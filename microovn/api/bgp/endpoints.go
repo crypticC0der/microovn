@@ -31,6 +31,13 @@ var BgpCheckInterfaceEndpoint = microTypes.Endpoint{
 	Get:  microTypes.EndpointAction{Handler: checkInterfaceHandler, AllowUntrusted: false, ProxyTarget: true},
 }
 
+// BgpBirdEndpoint allows an operator to push a raw BIRD configuration
+// (`microovn setup bird`). It is node-local and fire-and-forget.
+var BgpBirdEndpoint = microTypes.Endpoint{
+	Path: "bgp/bird",
+	Post: microTypes.EndpointAction{Handler: setupBirdHandler, AllowUntrusted: false, ProxyTarget: true},
+}
+
 func setupBgpHandler(s microTypes.State, r *http.Request) microTypes.Response {
 	resp := types.SetupBgpResponse{}
 
@@ -169,6 +176,28 @@ func interfaceExists(name string) bool {
 	return err == nil
 }
 
+func setupBirdHandler(s microTypes.State, r *http.Request) microTypes.Response {
+	resp := types.SetupBirdResponse{}
+
+	if !microTypes.IsNotification(r) {
+		var req types.SetupBirdRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			return microTypes.BadRequest(errors.New("failed to decode request body"))
+		}
+		if strings.TrimSpace(req.Config) == "" {
+			return microTypes.BadRequest(errors.New("missing BIRD configuration"))
+		}
+
+		if err := bgp.SetupBirdConfig(r.Context(), s, req.Config); err != nil {
+			return microTypes.SmartError(fmt.Errorf("failed to apply BIRD configuration: %w", err))
+		}
+	}
+
+	resp.Success = true
+	resp.Message = "BIRD configuration applied"
+	return microTypes.SyncResponse(true, &resp)
+}
+
 func CheckBgpInterfaceFromClusterConfig(ctx context.Context, s microTypes.State) error {
 	ifaceItem, _ := config.GetConfig(ctx, s, types.BgpConfigKeyInterface)
 	if ifaceItem != nil && ifaceItem.Value != "" {
@@ -237,10 +266,8 @@ func EnableBgpOnNodeFromClusterConfig(ctx context.Context, s microTypes.State) e
 	return microOvnNode.EnableService(ctx, s, types.SrvBgp, extraConfig)
 }
 
-const ovsBgpEnabledKey = "microovn-bgp-enabled"
-const ovsBgpVrfKey = "microovn-bgp-vrf"
+const ovsBgpEnabledKey = "microovn-bgp-setup"
 const ovsBgpAsnKey = "microovn-bgp-asn"
-const ovsBgpAsnRangeKey = "microovn-bgp-asn-range"
 
 func EnableBgpFromOVSExternalIDs(ctx context.Context, s microTypes.State) error {
 	switchActive, err := microOvnNode.HasServiceActive(ctx, s, types.SrvSwitch)
@@ -260,39 +287,21 @@ func EnableBgpFromOVSExternalIDs(ctx context.Context, s microTypes.State) error 
 		return nil
 	}
 
+	// The ASN knob is chassis-wide and lives on Open_vSwitch (shared with attach
+	// mode); read it once rather than per-bridge.
+	asn, err := bgp.VsctlGetIfExists(ctx, s, "Open_vSwitch", ".", "external-ids", ovsBgpAsnKey)
+	if err != nil {
+		return fmt.Errorf("failed to read %s on Open_vSwitch: %w", ovsBgpAsnKey, err)
+	}
+
 	for _, bridgeName := range bridgeNames {
 		logger.Infof("Enabling BGP on bridge %s from OVS external IDs", bridgeName)
 
 		bgpConfig := &types.ExtraBgpConfig{
 			Bridge: bridgeName,
 		}
-
-		vrf, err := bgp.VsctlGetIfExists(ctx, s, "Bridge", bridgeName, "external-ids", ovsBgpVrfKey)
-		if err != nil {
-			return fmt.Errorf("failed to read %s on bridge %s: %w", ovsBgpVrfKey, bridgeName, err)
-		}
-		if vrf != "" {
-			bgpConfig.Vrf = vrf
-		}
-
-		asn, err := bgp.VsctlGetIfExists(ctx, s, "Bridge", bridgeName, "external-ids", ovsBgpAsnKey)
-		if err != nil {
-			return fmt.Errorf("failed to read %s on bridge %s: %w", ovsBgpAsnKey, bridgeName, err)
-		}
 		if asn != "" {
 			bgpConfig.Asn = asn
-		} else {
-			asnRange, err := bgp.VsctlGetIfExists(ctx, s, "Bridge", bridgeName, "external-ids", ovsBgpAsnRangeKey)
-			if err != nil {
-				return fmt.Errorf("failed to read %s on bridge %s: %w", ovsBgpAsnRangeKey, bridgeName, err)
-			}
-			if asnRange != "" {
-				parsed, err := types.ParseAsnRange(asnRange)
-				if err != nil {
-					return fmt.Errorf("invalid %s on bridge %s: %w", ovsBgpAsnRangeKey, bridgeName, err)
-				}
-				bgpConfig.AsnRange = parsed
-			}
 		}
 
 		extraConfig := &types.ExtraServiceConfig{
