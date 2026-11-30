@@ -256,7 +256,13 @@ func attachPortName(chassis string, routerPort string) string {
 // ownedAttachPorts returns the logical-router-port names this chassis has
 // recorded as attached in the local OVS ownership journal.
 func ownedAttachPorts(ctx context.Context, s microTypes.State) ([]string, error) {
-	raw, err := VsctlGetIfExists(ctx, s, "Open_vSwitch", ".", "external-ids", BgpAttachedTag)
+	return ownedPortsByTag(ctx, s, BgpAttachedTag)
+}
+
+// ownedPortsByTag returns the values recorded in the local OVS ownership journal
+// for the given external-id key (a comma-separated list).
+func ownedPortsByTag(ctx context.Context, s microTypes.State, tag string) ([]string, error) {
+	raw, err := VsctlGetIfExists(ctx, s, "Open_vSwitch", ".", "external-ids", tag)
 	if err != nil {
 		return nil, err
 	}
@@ -272,40 +278,55 @@ func ownedAttachPorts(ctx context.Context, s microTypes.State) ([]string, error)
 
 // addOwnedPort records lrp in the local ownership journal, idempotently.
 func addOwnedPort(ctx context.Context, s microTypes.State, lrp string) error {
-	ports, err := ownedAttachPorts(ctx, s)
+	return addOwnedPortByTag(ctx, s, BgpAttachedTag, lrp)
+}
+
+// addOwnedPortByTag records value in the ownership journal keyed by tag,
+// idempotently.
+func addOwnedPortByTag(ctx context.Context, s microTypes.State, tag, value string) error {
+	ports, err := ownedPortsByTag(ctx, s, tag)
 	if err != nil {
 		return err
 	}
 	for _, p := range ports {
-		if p == lrp {
+		if p == value {
 			return nil
 		}
 	}
-	ports = append(ports, lrp)
-	return writeOwnedPorts(ctx, s, ports)
+	ports = append(ports, value)
+	return writeOwnedPortsByTag(ctx, s, tag, ports)
 }
 
 // removeOwnedPort drops lrp from the local ownership journal.
 func removeOwnedPort(ctx context.Context, s microTypes.State, lrp string) error {
-	ports, err := ownedAttachPorts(ctx, s)
+	return removeOwnedPortByTag(ctx, s, BgpAttachedTag, lrp)
+}
+
+// removeOwnedPortByTag drops value from the ownership journal keyed by tag.
+func removeOwnedPortByTag(ctx context.Context, s microTypes.State, tag, value string) error {
+	ports, err := ownedPortsByTag(ctx, s, tag)
 	if err != nil {
 		return err
 	}
 	out := ports[:0]
 	for _, p := range ports {
-		if p != lrp {
+		if p != value {
 			out = append(out, p)
 		}
 	}
-	return writeOwnedPorts(ctx, s, out)
+	return writeOwnedPortsByTag(ctx, s, tag, out)
 }
 
 func writeOwnedPorts(ctx context.Context, s microTypes.State, ports []string) error {
+	return writeOwnedPortsByTag(ctx, s, BgpAttachedTag, ports)
+}
+
+func writeOwnedPortsByTag(ctx context.Context, s microTypes.State, tag string, ports []string) error {
 	if len(ports) == 0 {
-		_, err := ovnCmd.VSCtl(ctx, s, "remove", "Open_vSwitch", ".", "external_ids", BgpAttachedTag)
+		_, err := ovnCmd.VSCtl(ctx, s, "remove", "Open_vSwitch", ".", "external_ids", tag)
 		return err
 	}
-	_, err := ovnCmd.VSCtl(ctx, s, "set", "Open_vSwitch", ".", "external_ids:"+BgpAttachedTag+"="+strings.Join(ports, ","))
+	_, err := ovnCmd.VSCtl(ctx, s, "set", "Open_vSwitch", ".", "external_ids:"+tag+"="+strings.Join(ports, ","))
 	return err
 }
 
@@ -708,6 +729,23 @@ func supportsSlash31LRP(raw string) bool {
 		return true
 	}
 	return major == 26 && minor == 3 && patch >= 3
+}
+
+// supportsNumberedBridgePeering reports whether the central (northd) version
+// handles the learned-route out-of-subnet nexthop that numbered bridge-peering's
+// /32 on-link mode depends on. It landed on main as 86b0fdfdfe and was first
+// released in 26.03.1; 26.09.0 and later also carry it. An older central drops
+// the BGP-learned routes' out-of-subnet nexthop, so numbered (IPv4) peering on
+// such a central is skipped with a warning.
+func supportsNumberedBridgePeering(raw string) bool {
+	major, minor, patch, ok := parseNorthdVersion(raw)
+	if !ok {
+		return false
+	}
+	if major > 26 || (major == 26 && minor > 3) {
+		return true
+	}
+	return major == 26 && minor == 3 && patch >= 1
 }
 
 // discoverAttachTargets scans the NB for LRPs tagged with BgpAttachMarker and
@@ -1239,7 +1277,7 @@ func attachConverged(ctx context.Context, s microTypes.State, cfg attachConfig, 
 	// fail convergence so attachUplink repairs it rather than leaving the old
 	// address/RA state behind.
 	if target.LocalIP.IsValid() {
-		cidrs, err := vethIPv4CIDRs(ctx, host)
+		cidrs, err := ifaceIPv4CIDRs(ctx, host)
 		if err != nil || len(cidrs) != 1 || cidrs[0] != target.LocalIP.String() {
 			return false
 		}
@@ -1248,7 +1286,7 @@ func attachConverged(ctx context.Context, s microTypes.State, cfg attachConfig, 
 		if err != nil || strings.TrimSpace(send) != "true" {
 			return false
 		}
-		cidrs, err := vethIPv4CIDRs(ctx, host)
+		cidrs, err := ifaceIPv4CIDRs(ctx, host)
 		if err != nil || len(cidrs) != 0 {
 			return false
 		}
@@ -1324,10 +1362,11 @@ func linkHasMaster(linkOut string, master string) bool {
 	return false
 }
 
-// vethIPv4CIDRs returns the IPv4 "ip/len" addresses currently on a veth, from
-// `ip -o addr show`. Used to detect stale addresses left behind by a
-// numbered<->unnumbered or address flip so they can be flushed.
-func vethIPv4CIDRs(ctx context.Context, iface string) ([]string, error) {
+// ifaceIPv4CIDRs returns the IPv4 "ip/len" addresses currently on an interface
+// (a veth, or an OVS bridge for bridge-peering), from `ip -o addr show`. Used
+// to detect stale addresses left behind by a numbered<->unnumbered or address
+// flip so they can be flushed.
+func ifaceIPv4CIDRs(ctx context.Context, iface string) ([]string, error) {
 	out, err := shared.RunCommand(ctx, "ip", "-o", "addr", "show", "dev", iface)
 	if err != nil {
 		return nil, err
@@ -1427,7 +1466,7 @@ func attachUplink(ctx context.Context, s microTypes.State, cfg attachConfig, tar
 	// flushed too. This is intentionally converge-on-change, not add-only, so a
 	// mode/address flip never leaves a stale address or connected route.
 	{
-		cidrs, err := vethIPv4CIDRs(ctx, host)
+		cidrs, err := ifaceIPv4CIDRs(ctx, host)
 		if err != nil {
 			return err
 		}
@@ -1632,18 +1671,93 @@ func updatePortMapping(ctx context.Context, s microTypes.State, key, value strin
 // into the VRF. In that case the render collapses to a single kernel protocol
 // that both learns the owner-produced /32s (for advertisement) and exports the
 // BGP-imported routes into the VRF, with no pipe or secondary "learned" table.
+// attachBirdConfig renders the BIRD configuration for attach mode alone. It is
+// the attach-only slice of renderBirdConfig (which also composes the
+// bridge-peering render when both are active).
 func attachBirdConfig(cfg attachConfig) string {
+	return renderBirdConfig(&cfg, nil)
+}
+
+// renderBirdConfig renders the composed BIRD configuration for the node,
+// unifying the attach render and the bridge-peering render into one daemon:
+//
+//   - one shared header (log/router-id/device/bfd);
+//   - one shared advertisements kernel protocol reading /32s from the
+//     chassis-wide advertise table (the export side depends on whether the
+//     advertise table collapses into an attach or bridge learn table);
+//   - the attach learn side (pipe + egress into the OVN VRF) when attach is
+//     active and its learn table differs from the advertise table;
+//   - the bridge-peering learn kernel protocol (publishing RTS_BGP routes into
+//     the owner's learn table) when bridge-peering is active and its learn
+//     table differs from the advertise table;
+//   - the per-target BGP sessions of both families with globally-unique upling
+//     indices (attach first, then bridge), plus the optional underlay block.
+//
+// attach and bridge are both optional; at least one is set by the reconciler.
+func renderBirdConfig(attach *attachConfig, bridge *bridgeConfig) string {
 	var b strings.Builder
-	vrfName := getVrfName(strconv.FormatUint(uint64(cfg.LearnTable), 10))
-	importLine := cfg.ImportPolicy.importLine()
-	pipeFilter := cfg.ImportPolicy.pipeExportFilter()
-	fmt.Fprintf(&b, "# Generated by microovn attach mode.\nlog syslog all;\nrouter id %s;\nprotocol device {}\n", cfg.RouterID)
+
+	var routerID string
+	var localASN uint32
+	var advertise uint32
+	var importPolicy importPolicy
+	var underlay *UnderlayConfig
+	var attachLearn, bridgeLearn uint32
+
+	if attach != nil {
+		routerID = attach.RouterID
+		localASN = attach.LocalASN
+		advertise = attach.AdvertiseTable
+		importPolicy = attach.ImportPolicy
+		underlay = attach.Underlay
+		attachLearn = attach.LearnTable
+	}
+	if bridge != nil {
+		if routerID == "" {
+			routerID = bridge.RouterID
+		}
+		if localASN == 0 {
+			localASN = bridge.LocalASN
+		}
+		if advertise == 0 {
+			advertise = bridge.AdvertiseTable
+		}
+		if bridge.Underlay != nil {
+			underlay = bridge.Underlay
+		}
+		bridgeLearn = bridge.LearnTable
+	}
+	// The import policy is shared across both families (a single chassis-wide
+	// knob); when only bridge is active, its config carries it.
+	if bridge != nil && attach == nil {
+		importPolicy = bridge.ImportPolicy
+	}
+
+	importLine := importPolicy.importLine()
+	pipeFilter := importPolicy.pipeExportFilter()
+	vrfName := getVrfName(strconv.FormatUint(uint64(attachLearn), 10))
+
+	fmt.Fprintf(&b, "# Generated by microovn attach mode.\nlog syslog all;\nrouter id %s;\nprotocol device {}\n", routerID)
 	b.WriteString("protocol bfd {\n strict bind yes;\n")
-	if cfg.Underlay != nil {
-		b.WriteString(underlayBfdInterfaces(*cfg.Underlay))
+	if underlay != nil {
+		b.WriteString(underlayBfdInterfaces(*underlay))
 	}
 	b.WriteString("}\n")
-	if cfg.AdvertiseTable == cfg.LearnTable {
+
+	// Shared advertisements kernel protocol. The import is always the /32s the
+	// topology owner ships into the advertise table. The export collapses when
+	// the advertise table equals a learn table (attach's pipe filter, or
+	// bridge-peering's RTS_BGP filter); otherwise it exports nothing.
+	var advExport string
+	switch {
+	case advertise != 0 && attachLearn != 0 && advertise == attachLearn:
+		advExport = pipeFilter
+	case advertise != 0 && bridgeLearn != 0 && advertise == bridgeLearn:
+		advExport = bridgeLearnFilter
+	default:
+		advExport = ""
+	}
+	if advExport != "" {
 		fmt.Fprintf(&b, `protocol kernel advertisements {
  kernel table %d;
  learn;
@@ -1652,14 +1766,20 @@ func attachBirdConfig(cfg attachConfig) string {
   export filter { %s };
  };
 }
-`, cfg.LearnTable, pipeFilter)
+`, advertise, advExport)
 	} else {
 		fmt.Fprintf(&b, `protocol kernel advertisements {
  kernel table %d;
  learn;
  ipv4 { import filter { if net.len = 32 then accept; reject; }; export none; };
 }
-ipv4 table learned;
+`, advertise)
+	}
+
+	// Attach learn side: pipe + egress into the OVN VRF (skipped when the
+	// advertise table already collapsed into the attach learn table).
+	if attachLearn != 0 && advertise != attachLearn {
+		fmt.Fprintf(&b, `ipv4 table learned;
 protocol pipe to_ovn {
  table master4;
  peer table learned;
@@ -1670,17 +1790,36 @@ protocol kernel egress {
  kernel table %d;
  ipv4 { table learned; import none; export all; };
 }
-`, cfg.AdvertiseTable, pipeFilter, cfg.LearnTable)
+`, pipeFilter, attachLearn)
 	}
-	for i, target := range cfg.Targets {
-		host, _ := attachInterfaces(target.RouterPort)
-		for j, p := range target.Peers {
-			if target.LocalIP.IsValid() {
-				// Numbered: explicit local (the LRP's own transit address,
-				// which the veth shares with the LRP) and a plain IPv4 next hop
-				// — no `interface`/IPv6-extended-next-hop, which are the
-				// unnumbered mechanisms.
-				fmt.Fprintf(&b, `protocol bgp uplink_%d_peer_%d {
+
+	// Bridge-peering learn side: a pipe + egress pair publishing RTS_BGP routes
+	// into the owner's learn table, mirroring the attach pipe/egress so the
+	// egress kernel protocol lives on its own BIRD table (BIRD allows only one
+	// kernel syncer per BIRD table; the shared advertisements protocol already
+	// sits on master4). Skipped when collapsed into the advertise table.
+	if bridgeLearn != 0 && advertise != bridgeLearn {
+		fmt.Fprintf(&b, `ipv4 table bridge_learned;
+protocol pipe to_ovn_bridge {
+ table master4;
+ peer table bridge_learned;
+ import none;
+ export filter { %s };
+}
+protocol kernel bridge_learn {
+ kernel table %d;
+ ipv4 { table bridge_learned; import none; export all; };
+}
+`, bridgeLearnFilter, bridgeLearn)
+	}
+
+	// Attach BGP sessions (indices 0..N-1).
+	if attach != nil {
+		for i, target := range attach.Targets {
+			host, _ := attachInterfaces(target.RouterPort)
+			for j, p := range target.Peers {
+				if target.LocalIP.IsValid() {
+					fmt.Fprintf(&b, `protocol bgp uplink_%d_peer_%d {
  vrf "%s";
  local as %d;
  local %s;
@@ -1698,13 +1837,10 @@ protocol kernel egress {
  };
  bfd { passive yes; };
 }
-`, i, j, vrfName, cfg.LocalASN, target.LocalIP.Addr(), p.Address, p.ASN, importLine)
-				continue
-			}
-			// Unnumbered (unchanged from the pre-numbered render): pin the
-			// source via `interface` + IPv6 extended-next-hop so the IPv4
-			// routes ride an IPv6 link-local peer.
-			fmt.Fprintf(&b, `protocol bgp uplink_%d_peer_%d {
+`, i, j, vrfName, localASN, target.LocalIP.Addr(), p.Address, p.ASN, importLine)
+					continue
+				}
+				fmt.Fprintf(&b, `protocol bgp uplink_%d_peer_%d {
  vrf "%s";
  interface "%s";
  local as %d;
@@ -1724,25 +1860,38 @@ protocol kernel egress {
  };
  bfd { passive yes; };
 }
-`, i, j, vrfName, host, cfg.LocalASN, p.Address, p.ASN, importLine)
+`, i, j, vrfName, host, localASN, p.Address, p.ASN, importLine)
+			}
 		}
 	}
 
-	// Hybrid: compose the structured underlay underneath the attach render. The
-	// roles are address-family-disjoint (IPv6 underlay, IPv4 attach) and the
-	// singletons (log/router-id/device/bfd) are emitted once above; the underlay
-	// contributes only its per-uplink BGP sessions (and its BFD interfaces, merged
-	// into the shared bfd protocol).
-	if cfg.Underlay != nil {
-		b.WriteString(underlayComposeBlock(*cfg.Underlay))
+	// Bridge-peering BGP sessions (indices offset after the attach targets).
+	if bridge != nil {
+		offset := 0
+		if attach != nil {
+			offset = len(attach.Targets)
+		}
+		for i, target := range bridge.Targets {
+			for j, p := range target.Peers {
+				fmt.Fprintf(&b, "%s\n", bridgeBgpBlock(offset+i, j, localASN, importLine, target, p))
+			}
+		}
+	}
+
+	// Hybrid: compose the structured underlay underneath. The singletons are
+	// emitted once above; the underlay contributes only its per-uplink BGP
+	// sessions (and its BFD interfaces, merged into the shared bfd protocol).
+	if underlay != nil {
+		b.WriteString(underlayComposeBlock(*underlay))
 	}
 
 	return b.String()
 }
 
-// writeBirdConfig renders the attach BIRD config and applies it.
-func writeBirdConfig(ctx context.Context, s microTypes.State, cfg attachConfig) error {
-	return applyBirdConfig(ctx, s, attachBirdConfig(cfg))
+// writeBirdConfig renders the composed attach+bridge-peering BIRD config and
+// applies it. Either (or both) of attach and bridge may be set.
+func writeBirdConfig(ctx context.Context, s microTypes.State, attach *attachConfig, bridge *bridgeConfig) error {
+	return applyBirdConfig(ctx, s, renderBirdConfig(attach, bridge))
 }
 
 // resetBirdConfig restores BIRD's default configuration, used by the
