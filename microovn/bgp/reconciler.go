@@ -47,62 +47,74 @@ func StartReconciler(s microTypes.State) {
 	})
 }
 
-// ReconcileAttach performs one converge pass: it reads the attach markers and
-// knobs from OVS/OVN and reconciles the running state to match (attach new,
-// detach removed, re-apply changed, render BIRD). It is safe to call repeatedly.
+// ReconcileAttach performs one converge pass: it reads the attach markers, the
+// bridge-peering markers and the chassis knobs from OVS/OVN and reconciles the
+// running state to match (attach new, detach removed, re-apply changed, render
+// one composed BIRD config). It is safe to call repeatedly.
 func ReconcileAttach(ctx context.Context, s microTypes.State) error {
-	// Attach only makes sense on a node running the OVS switch. Skip the whole
-	// pass cheaply otherwise, so central-only nodes don't block on the (30s)
-	// switch DB wait every tick and log reconciler failures for a feature they
-	// haven't enabled.
+	// BGP integration only makes sense on a node running the OVS switch. Skip
+	// the whole pass cheaply otherwise, so central-only nodes don't block on the
+	// (30s) switch DB wait every tick and log reconciler failures for a feature
+	// they haven't enabled.
 	if !switchServiceActive(ctx, s) {
 		return nil
 	}
 
-	// Mutual exclusion: managed (own-topology) BGP and attach must not both
-	// drive a node. If we can't confirm the managed path is absent (an NB blip),
-	// skip this tick conservatively rather than risk both paths driving BIRD.
+	// Mutual exclusion: managed (own-topology) BGP and the dynamic paths must not
+	// both drive a node. If we can't confirm the managed path is absent (an NB
+	// blip), skip this tick conservatively rather than risk both driving BIRD.
 	managed, err := HasManagedBgp(ctx, s)
 	if err != nil {
 		logger.Warnf("Failed to check whether managed BGP is active, skipping attach: %v", err)
 		return nil
 	}
 	if managed {
-		// Managed BGP and attach are mutually exclusive. A node that switched
-		// modes keeps no interconnect bridge (an attach-only resource), so tear
-		// any stale one down alongside skipping attach. Idempotent and cheap.
 		if err := teardownInterconnect(ctx, s); err != nil {
 			logger.Warnf("Failed to tear down interconnect: %v", err)
 		}
 		return nil
 	}
 
-	targets, tagged, foreign, err := discoverAttachTargets(ctx, s)
+	// Discover both independent path families in the same tick.
+	attachTargets, attachTagged, attachForeign, err := discoverAttachTargets(ctx, s)
 	if err != nil {
 		return err
 	}
-	taggedSet := map[string]bool{}
-	for _, l := range tagged {
-		taggedSet[l] = true
+	attachTaggedSet := map[string]bool{}
+	for _, l := range attachTagged {
+		attachTaggedSet[l] = true
 	}
-	foreignSet := map[string]bool{}
-	for _, l := range foreign {
-		foreignSet[l] = true
+	attachForeignSet := map[string]bool{}
+	for _, l := range attachForeign {
+		attachForeignSet[l] = true
 	}
 
-	owned, err := ownedAttachPorts(ctx, s)
+	bridgeTargets, bridgeTagged, err := discoverBridgeTargets(ctx, s)
+	if err != nil {
+		return err
+	}
+	bridgeTaggedSet := map[string]bool{}
+	for _, b := range bridgeTagged {
+		bridgeTaggedSet[b] = true
+	}
+
+	ownedAttach, err := ownedAttachPorts(ctx, s)
+	if err != nil {
+		return err
+	}
+	ownedBridge, err := ownedBridgeTargets(ctx, s)
 	if err != nil {
 		return err
 	}
 
-	// Detach only owned ports that are affirmatively not-ours: the marker was
-	// removed (not in "tagged") or the router moved to another chassis (in
-	// "foreign"). A port still tagged but unresolved this pass (a transient NB
-	// read error) is kept, so a transient failure never tears down a live BGP
-	// session.
+	// Detach only owned targets that are affirmatively not-ours: the intent
+	// marker was removed (not in "tagged") or, for attach, the router moved to
+	// another chassis (in "foreign"). A target still tagged but unresolved this
+	// pass (a transient read error) is kept, so a transient failure never tears
+	// down a live BGP session.
 	detachedAny := false
-	for _, routerPort := range owned {
-		if !taggedSet[routerPort] || foreignSet[routerPort] {
+	for _, routerPort := range ownedAttach {
+		if !attachTaggedSet[routerPort] || attachForeignSet[routerPort] {
 			if detachErr := detachPort(ctx, s, routerPort); detachErr != nil {
 				logger.Warnf("Failed to detach %s: %v", routerPort, detachErr)
 			} else {
@@ -110,21 +122,35 @@ func ReconcileAttach(ctx context.Context, s microTypes.State) error {
 			}
 		}
 	}
+	for _, bridge := range ownedBridge {
+		if !bridgeTaggedSet[bridge] {
+			if detachErr := detachBridgeTarget(ctx, s, bridge); detachErr != nil {
+				logger.Warnf("Failed to detach bridge %s: %v", bridge, detachErr)
+			} else {
+				detachedAny = true
+			}
+		}
+	}
 
-	if len(targets) == 0 {
-		// No resolved local targets this pass. Stop BIRD only when every tagged
-		// port is affirmatively foreign (or there are none) AND we either tore
-		// something down this pass or BIRD still runs an attach-generated
-		// config (e.g. a previous teardown failed). A tagged port that failed
-		// to resolve transiently stays in "tagged" but not "foreign", so BIRD
-		// survives an NB/leader-election blip. The idle gate-on/marker-free
-		// state stays quiet (no snapd churn, no `setup bird` clobber).
-		noLocal := len(tagged) == len(foreign)
-		if noLocal {
-			// The interconnect only exists to serve an active attach on this
-			// chassis. Tear it down with BIRD once no local target remains, so
-			// a topology owner deleting the flat provider network leaves nothing
-			// stale behind. Idempotent; cheap when nothing was created.
+	// Mutual exclusion: attach and bridge-peering are alternative datapaths — a
+	// chassis runs one or the other, never both. When both intents are present,
+	// hold (do not reconcile, detach, render or tear down beyond the already-done
+	// detach of affirmatively-removed targets) and surface a visible error
+	// instead of silently reconciling one and skipping the other.
+	if bothDynamicIntents(attachTagged, attachForeign, bridgeTagged) {
+		logger.Errorf("attach and bridge-peering are mutually exclusive, but both are configured on %s (attach LRPs: %v; bridges: %v); keep one and remove the other", s.Name(), attachTagged, bridgeTagged)
+		return nil
+	}
+
+	if len(attachTargets) == 0 && len(bridgeTargets) == 0 {
+		// No resolved local targets of either family this pass. Stop BIRD only
+		// when every tagged port/bridge is affirmatively gone AND we either tore
+		// something down this pass or BIRD still runs a microovn-generated
+		// config (e.g. a previous teardown failed). A tagged target that failed
+		// to resolve transiently survives an NB/leader-election blip.
+		attachNoLocal := len(attachTagged) == len(attachForeign)
+		bridgeNoLocal := len(bridgeTagged) == 0
+		if attachNoLocal && bridgeNoLocal {
 			if err := teardownInterconnect(ctx, s); err != nil {
 				logger.Warnf("Failed to tear down interconnect: %v", err)
 			}
@@ -135,8 +161,8 @@ func ReconcileAttach(ctx context.Context, s microTypes.State) error {
 		return nil
 	}
 
-	// Attach requires OVN >= 26.03 on the central side; skip (never hard-fail)
-	// if we can't prove that.
+	// The dynamic paths require OVN >= 26.03 on the central side (they are
+	// anchored on dynamic-routing-vrf-id); skip (never hard-fail) if unproven.
 	supports, northdVersion, err := centralSupportsAttach(ctx, s)
 	if err != nil {
 		logger.Warnf("Unable to determine central OVN version, skipping attach: %v", err)
@@ -147,14 +173,33 @@ func ReconcileAttach(ctx context.Context, s microTypes.State) error {
 		return nil
 	}
 	if !supportsSlash31LRP(northdVersion) {
-		// A /31 LRP is unsafe on this central (peer address treated as the
-		// broadcast). Warn so an operator using /31 knows to switch to /30; the
-		// session still forms, so this is advisory.
-		for _, t := range targets {
+		for _, t := range attachTargets {
 			if t.LocalIP.IsValid() && t.LocalIP.Bits() == 31 {
 				logger.Warnf("router port %s uses a /31 transit prefix, which needs central OVN >= 26.03.3 (central is %s); prefer a /30", t.RouterPort, northdVersion)
 			}
 		}
+	}
+
+	// Numbered bridge-peering (/32 on-link) depends on learned-route
+	// out-of-subnet nexthop handling first released in OVN 26.03.1. Skip only the
+	// numbered bridge targets on an older central; the attach path's 26.03 gate
+	// is deliberately left unchanged.
+	if !supportsNumberedBridgePeering(northdVersion) {
+		kept := bridgeTargets[:0]
+		for _, t := range bridgeTargets {
+			if t.LocalIP.IsValid() {
+				logger.Warnf("numbered bridge-peering on %s needs central OVN >= 26.03.1 (central is %s); skipping", t.Bridge, northdVersion)
+			} else {
+				kept = append(kept, t)
+			}
+		}
+		bridgeTargets = kept
+	}
+
+	// If every target was filtered out by the bridge version gate, hold rather
+	// than rendering an empty config or tearing down a still-intended path.
+	if len(attachTargets) == 0 && len(bridgeTargets) == 0 {
+		return nil
 	}
 
 	routerID, asn, advertise, imp, err := readAttachKnobs(ctx, s)
@@ -162,18 +207,25 @@ func ReconcileAttach(ctx context.Context, s microTypes.State) error {
 		return err
 	}
 
-	// v2 collapses to a single VRF per chassis: every target shares one
-	// learn-table. A router with an owner-set vrf-id (or an already-enabled
-	// dynamic-routing tunnel_key) pins it; otherwise microovn defaults to the
-	// Neutron chassis-router convention (10).
-	learn, err := resolveChassisLearnTable(ctx, s, targets)
-	if err != nil {
-		return err
+	// Learn tables: attach and bridge-peering resolve independently (they anchor
+	// distinct routers). Each defaults to the Neutron chassis-router convention
+	// (10) when nothing pins it.
+	var attachLearn uint32
+	if len(attachTargets) > 0 {
+		attachLearn, err = resolveChassisLearnTable(ctx, s, attachTargets)
+		if err != nil {
+			return err
+		}
+	}
+	var bridgeLearn uint32
+	if len(bridgeTargets) > 0 {
+		bridgeLearn, err = resolveBridgeLearnTable(ctx, s, bridgeTargets)
+		if err != nil {
+			return err
+		}
 	}
 
-	// advertise-table defaults to the Neutron main-router convention (42), the
-	// kernel table the FIP producer writes /32s into. The owner may pin a
-	// distinct table via microovn-bgp-advertise-table.
+	// advertise-table defaults to the Neutron main-router convention (42).
 	if advertise == 0 {
 		advertise = defaultAdvertiseTable
 	}
@@ -193,95 +245,136 @@ func ReconcileAttach(ctx context.Context, s microTypes.State) error {
 		asn = uint32(n)
 	}
 
-	cfg := attachConfig{
-		RouterID:       routerID,
-		LocalASN:       asn,
-		AdvertiseTable: advertise,
-		LearnTable:     learn,
-		ImportPolicy:   imp,
-		Targets:        targets,
-	}
-
-	// Compose the structured underlay (if one is persisted) under the attach
-	// render, so a hybrid node runs both roles in one BIRD daemon.
-	if underlay, ok, err := readUnderlayConfig(); err != nil {
+	// Compose the structured underlay (if persisted) under the shared render.
+	var underlay *UnderlayConfig
+	if uc, ok, err := readUnderlayConfig(); err != nil {
 		return err
 	} else if ok {
-		cfg.Underlay = &underlay
+		underlay = &uc
 	}
 
-	// Attach or re-attach each desired target. Preflight runs only for targets we
-	// don't yet own; every target (owned or not) is then passed through the
-	// idempotent attachUplink, which verifies-and-repairs so a partially failed
-	// attach from an earlier tick re-converges. Errors are isolated per target:
-	// one bad target must not abort the healthy ones or their BIRD render.
+	var cfg *attachConfig
+	if len(attachTargets) > 0 {
+		cfg = &attachConfig{
+			RouterID:       routerID,
+			LocalASN:       asn,
+			AdvertiseTable: advertise,
+			LearnTable:     attachLearn,
+			ImportPolicy:   imp,
+			Targets:        attachTargets,
+			Underlay:       underlay,
+		}
+	}
+	var bcfg *bridgeConfig
+	if len(bridgeTargets) > 0 {
+		bcfg = &bridgeConfig{
+			RouterID:       routerID,
+			LocalASN:       asn,
+			AdvertiseTable: advertise,
+			LearnTable:     bridgeLearn,
+			ImportPolicy:   imp,
+			Targets:        bridgeTargets,
+			Underlay:       underlay,
+		}
+	}
+
+	// Reconcile each desired attach target. Preflight runs only for targets we
+	// don't yet own; every target is then passed through the idempotent
+	// attachUplink. Errors are isolated per target.
 	ownedSet := map[string]bool{}
-	for _, routerPort := range owned {
+	for _, routerPort := range ownedAttach {
 		ownedSet[routerPort] = true
 	}
-	var converged []attachTarget
-	for _, t := range targets {
-		// Addressing validation runs for every target, owned or not: preflight
-		// only gates new targets, so an owner editing the LRP networks/peers on
-		// a live attachment must still be caught (mode/address flips, family
-		// changes). A target that fails validation is skipped this tick, which
-		// keeps BIRD on its last good config (the tagged loop below sees the
-		// redirect is still ours and skips the render) — a single owner typo
-		// must not tear down the other healthy uplinks' sessions.
-		if err := validateAttachAddressing(t.Peers, t.LocalIP, cfg.LocalASN); err != nil {
+	var convergedAttach []attachTarget
+	for _, t := range attachTargets {
+		if err := validateAttachAddressing(t.Peers, t.LocalIP, asn); err != nil {
 			logger.Warnf("attach addressing invalid for %s: %v", t.RouterPort, err)
 			continue
 		}
 		if !ownedSet[t.RouterPort] {
 			if alreadyAttached(ctx, s, t) {
-				// A previous attach whose local journal was lost: re-journal and
-				// let attachUplink repair rather than failing preflight.
 				if err := addOwnedPort(ctx, s, t.RouterPort); err != nil {
 					logger.Warnf("failed to re-journal %s: %v", t.RouterPort, err)
 					continue
 				}
 				ownedSet[t.RouterPort] = true
-			} else if err := preflightAttach(ctx, s, cfg, t); err != nil {
+			} else if err := preflightAttach(ctx, s, *cfg, t); err != nil {
 				logger.Warnf("attach preflight failed for %s: %v", t.RouterPort, err)
 				continue
 			}
 		}
-		if err := attachUplink(ctx, s, cfg, t); err != nil {
+		if err := attachUplink(ctx, s, *cfg, t); err != nil {
 			logger.Warnf("failed to attach %s: %v", t.RouterPort, err)
 			continue
 		}
-		converged = append(converged, t)
+		convergedAttach = append(convergedAttach, t)
 	}
 
-	// Render BIRD only if no previously-attached target failed transiently. A
-	// transient failure must not drop a previously-attached peer: if any
-	// still-tagged port whose redirect points at our LSP failed to attach this
-	// pass, keep the last-rendered config. New or partially-attached ports (no
-	// redirect yet) are simply skipped and must not block the render; peers for
-	// affirmatively-removed ports are dropped in the detach pass above.
-	convergedSet := make(map[string]bool, len(converged))
-	for _, t := range converged {
+	// Reconcile each desired bridge-peering target through the idempotent
+	// bridgeUplink (which journals ownership itself).
+	var convergedBridge []bridgeTarget
+	for _, t := range bridgeTargets {
+		if err := validateBridgeAddressing(t.Peers, t.LocalIP, asn); err != nil {
+			logger.Warnf("bridge-peering addressing invalid for %s: %v", t.Bridge, err)
+			continue
+		}
+		if err := bridgeUplink(ctx, s, *bcfg, t); err != nil {
+			logger.Warnf("failed to attach bridge %s: %v", t.Bridge, err)
+			continue
+		}
+		convergedBridge = append(convergedBridge, t)
+	}
+
+	// Render BIRD only if no previously-attached target failed transiently: keep
+	// the last-good config rather than drop a live peer. Attach uses the redirect
+	// option as the "previously ours" marker; bridge uses the port-mapping entry.
+	convergedSet := make(map[string]bool, len(convergedAttach))
+	for _, t := range convergedAttach {
 		convergedSet[t.RouterPort] = true
 	}
-	for _, l := range tagged {
-		if foreignSet[l] || convergedSet[l] {
+	for _, l := range attachTagged {
+		if attachForeignSet[l] || convergedSet[l] {
 			continue
 		}
 		if ours, err := attachRedirectIsOurs(ctx, s, l); err != nil || ours {
 			return nil
 		}
 	}
+	convergedBridgeSet := make(map[string]bool, len(convergedBridge))
+	for _, t := range convergedBridge {
+		convergedBridgeSet[t.Bridge] = true
+	}
+	for _, b := range bridgeTagged {
+		if convergedBridgeSet[b] {
+			continue
+		}
+		if ours, err := bridgeMappingIsOurs(ctx, s, b); err != nil || ours {
+			return nil
+		}
+	}
 
 	reg := cfg
-	reg.Targets = converged
-	if err := writeBirdConfig(ctx, s, reg); err != nil {
+	if reg != nil {
+		reg.Targets = convergedAttach
+	}
+	breg := bcfg
+	if breg != nil {
+		breg.Targets = convergedBridge
+	}
+	if err := writeBirdConfig(ctx, s, reg, breg); err != nil {
 		return err
 	}
 
 	// Bring the fabric-facing interconnect bridge and its forwarding rules in
-	// line once attach is active. Failures are logged, not fatal: BIRD and the
-	// attach datapath already converged, and this will retry next tick.
-	if err := reconcileInterconnect(ctx, s); err != nil {
+	// line once the datapath is active. Steering is installed for each active
+	// bridge-peering target so its NIC traffic reaches the fabric localnet patch
+	// (the ingress into OVN at the chassis fabric LRP). Failures are logged, not
+	// fatal.
+	var steerBridges []steerBridge
+	for _, t := range convergedBridge {
+		steerBridges = append(steerBridges, steerBridge{Name: t.Bridge, IPv4: t.LocalIP, FabricLRPMAC: t.FabricMAC})
+	}
+	if err := reconcileInterconnect(ctx, s, steerBridges); err != nil {
 		logger.Warnf("Failed to reconcile interconnect: %v", err)
 	}
 	return nil
@@ -330,14 +423,34 @@ func switchServiceActive(ctx context.Context, s microTypes.State) bool {
 	return err == nil && active
 }
 
-// HasAttach reports whether attach mode is in use on this node: at least one
-// LRP tagged with the attach marker is pinned to this chassis.
+// HasAttach reports whether a dynamic BGP datapath (attach or bridge-peering)
+// is in use on this node: at least one LRP tagged with the attach marker is
+// pinned to this chassis, or at least one OVS bridge carries the bridge-peering
+// peers intent. It gates the mutual exclusions against managed BGP, `setup
+// bird` and the underlay around the reconciler-driven configs.
 func HasAttach(ctx context.Context, s microTypes.State) (bool, error) {
 	targets, _, _, err := discoverAttachTargets(ctx, s)
 	if err != nil {
 		return false, err
 	}
-	return len(targets) > 0, nil
+	if len(targets) > 0 {
+		return true, nil
+	}
+	bridges, _, err := discoverBridgeTargets(ctx, s)
+	if err != nil {
+		return false, err
+	}
+	return len(bridges) > 0, nil
+}
+
+// bothDynamicIntents reports whether both the attach and bridge-peering intents
+// are present locally (the mutual-exclusion trigger). Intent is the tagged
+// marker presence, not the resolved-target count, so the check is robust to a
+// transient resolution error on either side: attach counts a tagged LRP whose
+// router is not pinned elsewhere (len(attached) > len(foreign)), and bridge
+// counts any bridge carrying the peers key.
+func bothDynamicIntents(attachTagged, attachForeign, bridgeTagged []string) bool {
+	return (len(attachTagged) > len(attachForeign)) && len(bridgeTagged) > 0
 }
 
 // HasManagedBgp reports whether the managed (own-topology) BGP path is active,
