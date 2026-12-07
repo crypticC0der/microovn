@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/canonical/microovn/microovn/api/types"
+	"github.com/canonical/microovn/microovn/bgp"
 	"github.com/canonical/microovn/microovn/client"
 )
 
@@ -42,16 +43,6 @@ func (c *cmdEnableBird) Command() *cobra.Command {
 }
 
 func (c *cmdEnableBird) Run(_ *cobra.Command, _ []string) error {
-	m, err := microcluster.App(microcluster.Args{StateDir: c.common.FlagStateDir})
-	if err != nil {
-		return err
-	}
-
-	cli, err := m.LocalClient()
-	if err != nil {
-		return err
-	}
-
 	req := types.EnableBirdRequest{}
 
 	if c.stdin {
@@ -75,15 +66,50 @@ func (c *cmdEnableBird) Run(_ *cobra.Command, _ []string) error {
 		req.Config = configMap
 	}
 
-	resp, err := client.EnableBird(context.Background(), cli, req)
+	m, err := microcluster.App(microcluster.Args{StateDir: c.common.FlagStateDir})
 	if err != nil {
-		return fmt.Errorf("enable bird failed: %w", err)
-	}
-	if !resp.Success {
-		return errors.New(resp.Message)
+		return err
 	}
 
-	fmt.Println(resp.Message)
+	// Prefer the clustered path; fall back to applying locally when there is no
+	// daemon to talk to (no control socket, or a not-yet-bootstrapped daemon
+	// that refuses the request). The underlay render is identical either way.
+	present, err := m.FileSystem.IsControlSocketPresent()
+	if err != nil {
+		return err
+	}
+	if present {
+		if cli, err := m.LocalClient(); err == nil {
+			if resp, err := client.EnableBird(context.Background(), cli, req); err == nil {
+				if !resp.Success {
+					return errors.New(resp.Message)
+				}
+				fmt.Println(resp.Message)
+				return nil
+			}
+		}
+	}
+
+	return c.runStandalone(req)
+}
+
+// runStandalone applies the enable-bird request directly, without a microcluster
+// daemon. The structured path renders the typed underlay locally; the --stdin
+// path applies the raw config. The attach/managed BGP mutual exclusions do not
+// apply because there is no OVS or NB database on an unbootstrapped node.
+func (c *cmdEnableBird) runStandalone(req types.EnableBirdRequest) error {
+	if req.Raw != "" {
+		if err := bgp.SetupBirdConfigStandalone(context.Background(), req.Raw); err != nil {
+			return fmt.Errorf("enable bird failed: %w", err)
+		}
+		fmt.Println("BIRD configuration applied")
+		return nil
+	}
+
+	if err := bgp.EnableBirdStandalone(context.Background(), req.Uplinks, req.Config); err != nil {
+		return fmt.Errorf("enable bird failed: %w", err)
+	}
+	fmt.Println("Underlay BIRD enabled")
 	return nil
 }
 

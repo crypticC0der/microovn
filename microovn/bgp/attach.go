@@ -1890,8 +1890,8 @@ protocol kernel bridge_learn {
 
 // writeBirdConfig renders the composed attach+bridge-peering BIRD config and
 // applies it. Either (or both) of attach and bridge may be set.
-func writeBirdConfig(ctx context.Context, s microTypes.State, attach *attachConfig, bridge *bridgeConfig) error {
-	return applyBirdConfig(ctx, s, renderBirdConfig(attach, bridge))
+func writeBirdConfig(ctx context.Context, attach *attachConfig, bridge *bridgeConfig) error {
+	return applyBirdConfig(ctx, renderBirdConfig(attach, bridge))
 }
 
 // resetBirdConfig restores BIRD's default configuration, used by the
@@ -1925,9 +1925,10 @@ func birdConfigIsAttach() bool {
 
 // applyBirdConfig validates the given BIRD config with `bird -p`, writes it to
 // the running config location, starts BIRD and reloads it via birdc (retrying
-// briefly for the control socket to come up). It is used by both attach mode
-// and `microovn setup bird`.
-func applyBirdConfig(ctx context.Context, s microTypes.State, content string) error {
+// briefly for the control socket to come up). It is used by attach mode,
+// `microovn setup bird` and the standalone `microovn enable bird` path; it is
+// daemon-free and takes no microcluster state.
+func applyBirdConfig(ctx context.Context, content string) error {
 	// Serialise access to the shared BIRD config file + candidate across the
 	// reconciler, setup bird and the managed path.
 	birdConfigMu.Lock()
