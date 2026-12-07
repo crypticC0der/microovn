@@ -11,6 +11,28 @@ description: |-
 
 confinement: strict
 
+# The NVIDIA DOCA/MLX5 libraries create runtime files under /var/tmp
+# (e.g. the DOCA flow dump-server socket /var/tmp/doca_mlx5_hws_<pid>),
+# which a strict snap cannot write to. Remap /var/tmp into the snap's
+# writable area so the DOCA datapath can initialise on switch start. This
+# is the /var/tmp analogue of the RUNTIME_DIRECTORY relocation for DPDK.
+layout:
+  /var/tmp:
+    bind: $SNAP_COMMON/var/tmp
+
+environment:
+  SNAP_COMPONENTS: /snap/$SNAP_INSTANCE_NAME/components/$SNAP_REVISION
+
+package-repositories:
+  - type: apt
+    architectures: [amd64]
+    url: http://linux.mellanox.com/public/repo/doca/3.4.0/ubuntu26.04/x86_64/
+    key-id: 70454E6BF5D9C2D3B78709E8DC726C5E41B9CC50
+  - type: apt
+    architectures: [arm64]
+    url: http://linux.mellanox.com/public/repo/doca/3.4.0/ubuntu26.04/arm64-sbsa/
+    key-id: 70454E6BF5D9C2D3B78709E8DC726C5E41B9CC50
+
 slots:
   ovn-certificates:
     interface: content
@@ -39,6 +61,12 @@ hooks:
     plugs:
       - network
       - network-control
+      - hardware-observe
+  post-refresh:
+    plugs:
+      - network
+      - network-control
+      - hardware-observe
 
 apps:
   # Service
@@ -123,6 +151,7 @@ apps:
     command: commands/microovn
     plugs:
       - network
+      - hardware-observe
 
   ovn-appctl:
     command: commands/ovn-appctl
@@ -177,6 +206,22 @@ apps:
     daemon: oneshot
     timer: 02:00~02:30
 
+
+components:
+  ovs:
+    type: standard
+    summary: Open vSwitch with the kernel datapath
+    description: |-
+      The default Open vSwitch build using the in-kernel system datapath.
+      Selected by the MicroOVN inference layer on hosts without an accelerated
+      networking device.
+  ovs-doca:
+    type: standard
+    summary: Open vSwitch with the DOCA accelerated datapath
+    description: |-
+      The NVIDIA DOCA Open vSwitch build, using the accelerated datapath on
+      ConnectX/BlueField hardware. Selected by the MicroOVN inference layer on
+      hosts with a suitable accelerated networking device.
 
 parts:
   # Dependencies
@@ -255,6 +300,7 @@ parts:
       usr/sbin/: bin/
       usr/lib/: lib/
       usr/share/: share/
+      bin/ovs-vswitchd: (component/ovs)/bin/ovs-vswitchd
     prime:
       - bin/ovn-appctl
       - bin/ovn-controller
@@ -267,16 +313,12 @@ parts:
       - bin/ovs-dpctl
       - bin/ovs-ofctl
       - bin/ovs-vsctl
-      - bin/ovs-vswitchd
       - bin/ovsdb-client
       - bin/ovsdb-server
       - bin/ovsdb-tool
         # The lib cherry-picking is unfortunately necessary to avoid pulling in
         # external symlinks provided by the openssl package dependency.
         # (External symlinks, i.e. pointing at something in /, are not allowed.)
-      - lib/*/librte_*.so*
-      - lib/*/libethdev.so*
-      - lib/*/libvhost.so*
       - lib/*/libevent-2.1.so*
       - lib/*/libnuma.so.*
       - lib/*/bpf/*
@@ -292,6 +334,65 @@ parts:
         if [ -f "${CRAFT_PART_INSTALL}/usr/lib/openvswitch-switch-dpdk/ovs-vswitchd-dpdk" ]; then
             mv "${CRAFT_PART_INSTALL}/usr/lib/openvswitch-switch-dpdk/ovs-vswitchd-dpdk" "${CRAFT_PART_INSTALL}/bin/ovs-vswitchd-dpdk"
         fi
+
+  # DOCA Open vSwitch component. This part stages the NVIDIA DOCA build of OVS
+  # from the Mellanox package repository and places its vswitchd and accelerated
+  # libraries into the ovs-doca component, which the inference layer installs on
+  # hosts with a suitable ConnectX/BlueField device.
+  ovs-doca:
+    plugin: nil
+    stage-packages:
+      - doca-openvswitch-switch
+      - collectx-clxapi
+      - libnuma1
+      - libibumad3
+      - libibmad5
+    organize:
+      usr/lib/openvswitch-switch/ovs-vswitchd: (component/ovs-doca)/bin/ovs-vswitchd
+      usr/share/openvswitch/vswitch.ovsschema: (component/ovs-doca)/share/openvswitch/vswitch.ovsschema
+      usr/lib/*/libmlx5.so*: (component/ovs-doca)/lib/
+      usr/lib/*/libibverbs.so*: (component/ovs-doca)/lib/
+      usr/lib/*/libnvhws.so*: (component/ovs-doca)/lib/
+      usr/lib/*/libjansson.so*: (component/ovs-doca)/lib/
+      usr/lib/*/libunwind.so*: (component/ovs-doca)/lib/
+      usr/lib/*/libpcap.so*: (component/ovs-doca)/lib/
+      usr/lib/*/libnuma.so*: (component/ovs-doca)/lib/
+      usr/lib/*/libibumad.so*: (component/ovs-doca)/lib/
+      usr/lib/*/libibmad.so*: (component/ovs-doca)/lib/
+      opt/mellanox/collectx/lib/libclx_api.so*: (component/ovs-doca)/lib/
+      opt/mellanox/collectx/lib/libclx_grpc.so*: (component/ovs-doca)/lib/
+      opt/mellanox/collectx/lib/exporters/*: (component/ovs-doca)/lib/exporters/
+      # libcurl closure — libclx_api links libcurl.so.4, and core26 has neither
+      # libcurl nor most of its transitive deps (these are already staged via
+      # collectx-clxapi, but must be organised into the component to be shipped).
+      usr/lib/*/libcurl.so*: (component/ovs-doca)/lib/
+      usr/lib/*/libnghttp2.so*: (component/ovs-doca)/lib/
+      usr/lib/*/librtmp.so*: (component/ovs-doca)/lib/
+      usr/lib/*/libssh2.so*: (component/ovs-doca)/lib/
+      usr/lib/*/libpsl.so*: (component/ovs-doca)/lib/
+      usr/lib/*/libldap.so*: (component/ovs-doca)/lib/
+      usr/lib/*/liblber.so*: (component/ovs-doca)/lib/
+      usr/lib/*/libsasl2.so*: (component/ovs-doca)/lib/
+    prime:
+      # Only the files organised into the component are shipped; everything
+      # else staged by this part is excluded from the main snap payload.
+      - -*
+    stage:
+      # The DOCA openvswitch packages ship their own init/default files that
+      # collide with the Ubuntu openvswitch-switch staged by the `ovn` part.
+      - -etc/*
+    override-pull: &doca-only |
+      case "${CRAFT_ARCH_BUILD_FOR}" in
+        amd64|arm64)
+          craftctl default
+          ;;
+        *)
+          exit 0
+          ;;
+      esac
+    override-build: *doca-only
+    override-stage: *doca-only
+    override-prime: *doca-only
 
   # Main part
   microovn:
@@ -439,6 +540,12 @@ parts:
       - -docs/microovn/readme.txt
       - -docs/microovn/setup.txt
       - -docs/microovn/_*
+
+  engines:
+    plugin: dump
+    source: engines/
+    organize:
+      "*": engines/
 
   wrappers:
     plugin: dump
