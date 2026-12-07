@@ -3,6 +3,26 @@ set -eu
 
 . "${SNAP}/ovn.env"
 
+# Prefer the ovs-vswitchd and libraries provided by the engine selected for
+# this host. The engine is recorded by `microovn inference auto` during
+# install/refresh.
+active_engine="$(cat "${SNAP_COMMON}/data/inference/active" 2>/dev/null || true)"
+if [ -n "${active_engine}" ]; then
+    components_dir="${SNAP_COMPONENTS:-/snap/${SNAP_INSTANCE_NAME}/components/${SNAP_REVISION}}"
+    export PATH="${components_dir}/${active_engine}/bin:${PATH}"
+    export LD_LIBRARY_PATH="${components_dir}/${active_engine}/lib:${LD_LIBRARY_PATH:-}"
+fi
+
+# The NVIDIA DOCA build of Open vSwitch links a DPDK EAL that places its
+# per-process runtime directory under /var/run/dpdk, which the strict snap
+# confinement does not allow the switch service to write to. The EAL honours
+# $RUNTIME_DIRECTORY as an override, so point it inside the snap's own
+# writable area when the DOCA datapath is active.
+if [ "${active_engine}" = "ovs-doca" ]; then
+    export RUNTIME_DIRECTORY="${SNAP_COMMON}/run/dpdk"
+    mkdir -p "${RUNTIME_DIRECTORY}"
+fi
+
 # Setup directories
 export OVS_LOGDIR="${SNAP_COMMON}/logs"
 export OVS_SYSCONFDIR="${SNAP_COMMON}/data/switch"
@@ -11,12 +31,38 @@ export OVS_PKGDATADIR="${SNAP}/share/openvswitch"
 export OVS_BINDIR="${SNAP}/bin"
 export OVS_SBINDIR="${SNAP}/bin"
 
-mkdir -p ${OVS_RUNDIR} ${OVS_LOGDIR} ${OVS_DBDIR}
+mkdir -p ${OVS_RUNDIR} ${OVS_LOGDIR} ${OVS_DBDIR} "${SNAP_COMMON}/var/tmp"
 
-# Start vswitchd
+# Seed the OVS database with the active engine's schema. The DOCA build ships
+# its own vswitch.ovsschema (adding the Open_vSwitch doca_* status columns that
+# DOCA's ovs-vswitchd reads back); create a fresh conf.db from it, or convert an
+# existing one when the selected engine (and therefore its schema) has changed.
+schema="${OVS_PKGDATADIR}/vswitch.ovsschema"
+if [ -n "${active_engine}" ] && [ -n "${components_dir}" ]; then
+    engine_schema="${components_dir}/${active_engine}/share/openvswitch/vswitch.ovsschema"
+    if [ -f "${engine_schema}" ]; then
+        schema="${engine_schema}"
+    fi
+fi
+
+if [ ! -e "${OVS_DBDIR}/conf.db" ]; then
+    "${SNAP}/bin/ovsdb-tool" create "${OVS_DBDIR}/conf.db" "${schema}"
+else
+    db_cksum="$("${SNAP}/bin/ovsdb-tool" db-cksum "${OVS_DBDIR}/conf.db" 2>/dev/null || true)"
+    schema_cksum="$("${SNAP}/bin/ovsdb-tool" schema-cksum "${schema}")"
+    if [ "${db_cksum}" != "${schema_cksum}" ]; then
+        "${SNAP}/bin/ovsdb-tool" convert "${OVS_DBDIR}/conf.db" "${schema}"
+    fi
+fi
+
+# Start vswitchd. Pass the selected schema to ovs-ctl so its own
+# upgrade_db step uses the same schema (otherwise it re-converts the
+# conf.db back to the main snap's standard schema and drops the doca_*
+# columns). The ${schema} above already points at the engine schema.
 "${SNAP}/share/openvswitch/scripts/ovs-ctl" \
     start \
     --system-id="$(hostname)" \
+    --db-schema="${schema}" \
     --ovsdb-server-options="-vsyslog:info -vfile:off" \
     --ovs-vswitchd-options="-vsyslog:info -vfile:off"
 sleep infinity
