@@ -277,5 +277,39 @@ func EnableBird(ctx context.Context, s microTypes.State, uplinks []string, raw m
 		}
 	}
 
-	return applyBirdConfig(ctx, s, renderUnderlay(uc))
+	return applyBirdConfig(ctx, renderUnderlay(uc))
+}
+
+// EnableBirdStandalone applies the structured underlay configuration without a
+// microcluster daemon (no bootstrap / no microovnd), analogous to microovn.switch
+// OVS standalone and the microovn.bird snap service. The node name is taken from
+// os.Hostname() — the same value microovn uses for system-id — and feeds
+// generateAsnFromNodeName / generateBGPRouterID for the scalar defaults. The
+// attach / managed BGP mutual exclusions are skipped because an unbootstrapped
+// node has no OVS or NB database to query; it persists the underlay config and
+// applies the underlay-only render directly.
+func EnableBirdStandalone(ctx context.Context, uplinks []string, raw map[string]string) error {
+	node, err := os.Hostname()
+	if err != nil {
+		return fmt.Errorf("failed to determine hostname: %w", err)
+	}
+
+	uc, err := parseUnderlayConfig(node, uplinks, raw)
+	if err != nil {
+		return err
+	}
+	if err := writeUnderlayConfig(uc); err != nil {
+		return err
+	}
+
+	return applyBirdConfig(ctx, renderUnderlay(uc))
+}
+
+// SetupBirdConfigStandalone applies a raw BIRD configuration without a
+// microcluster daemon (the standalone --stdin path of `microovn enable bird`).
+// Like SetupBirdConfig it marshals a raw config through the shared
+// applyBirdConfig, but skips the attach/underlay mutual-exclusion checks that
+// require OVS/dqlite state.
+func SetupBirdConfigStandalone(ctx context.Context, rawConfig string) error {
+	return applyBirdConfig(ctx, rawConfig)
 }

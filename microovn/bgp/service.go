@@ -305,5 +305,5 @@ func SetupBirdConfig(ctx context.Context, s microTypes.State, rawConfig string) 
 		return errors.New("underlay BIRD is active; remove the underlay config before applying a raw BIRD configuration")
 	}
 
-	return applyBirdConfig(ctx, s, rawConfig)
+	return applyBirdConfig(ctx, rawConfig)
 }

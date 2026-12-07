@@ -361,7 +361,7 @@ func ReconcileAttach(ctx context.Context, s microTypes.State) error {
 	if breg != nil {
 		breg.Targets = convergedBridge
 	}
-	if err := writeBirdConfig(ctx, s, reg, breg); err != nil {
+	if err := writeBirdConfig(ctx, reg, breg); err != nil {
 		return err
 	}
 
@@ -394,7 +394,7 @@ func stopAndResetBird(ctx context.Context, s microTypes.State) error {
 	} else if ok {
 		// Hybrid teardown: the underlay session is still wanted, so re-render it
 		// in place of the attach config rather than stopping BIRD.
-		return applyBirdConfig(ctx, s, renderUnderlay(uc))
+		return applyBirdConfig(ctx, renderUnderlay(uc))
 	}
 	if err := snap.Stop(ctx, BirdService, true); err != nil {
 		logger.Warnf("Failed to stop BIRD: %v", err)
