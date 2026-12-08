@@ -3,6 +3,7 @@ package bgp
 import (
 	"fmt"
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -17,23 +18,26 @@ func TestValidateBridgeAddressing(t *testing.T) {
 	cases := []struct {
 		name     string
 		peers    []types.Peer
+		discover bool
 		localIP  netip.Addr
 		localASN uint32
 		wantErr  bool
 	}{
-		{"empty peers", nil, local, 65101, true},
-		{"zero asn", []types.Peer{mkp("10.0.0.2", 0)}, local, 65101, true},
-		{"local asn collision", []types.Peer{mkp("10.0.0.2", 65101)}, local, 65101, true},
-		{"valid numbered on-link", []types.Peer{mkp("10.0.0.2", 65000)}, local, 65101, false},
-		{"peer equals local", []types.Peer{mkp("10.0.0.1", 65000)}, local, 65101, true},
-		{"peer far outside local /32", []types.Peer{mkp("172.16.0.1", 65000)}, local, 65101, false},
-		{"v6 peer on numbered", []types.Peer{mkp("fe80::1", 65000)}, local, 65101, true},
-		{"unnumbered deferred", []types.Peer{mkp("fe80::1", 65000)}, zero, 65101, true},
-		{"unnumbered deferred no local", []types.Peer{mkp("fe80::1", 65000)}, zero, 65101, true},
+		{"empty peers", nil, false, local, 65101, true},
+		{"zero asn", []types.Peer{mkp("10.0.0.2", 0)}, false, local, 65101, true},
+		{"local asn collision", []types.Peer{mkp("10.0.0.2", 65101)}, false, local, 65101, true},
+		{"valid numbered on-link", []types.Peer{mkp("10.0.0.2", 65000)}, false, local, 65101, false},
+		{"peer equals local", []types.Peer{mkp("10.0.0.1", 65000)}, false, local, 65101, true},
+		{"peer far outside local /32", []types.Peer{mkp("172.16.0.1", 65000)}, false, local, 65101, false},
+		{"v6 peer on numbered", []types.Peer{mkp("fe80::1", 65000)}, false, local, 65101, true},
+		{"numbered without local", []types.Peer{mkp("10.0.0.2", 65000)}, false, zero, 65101, true},
+		{"discover valid", nil, true, zero, 65101, false},
+		{"discover with peers", []types.Peer{mkp("10.0.0.2", 65000)}, true, zero, 65101, true},
+		{"discover with local", nil, true, local, 65101, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			err := validateBridgeAddressing(c.peers, c.localIP, c.localASN)
+			err := validateBridgeAddressing(c.peers, c.discover, c.localIP, c.localASN)
 			if (err != nil) != c.wantErr {
 				t.Fatalf("validateBridgeAddressing err = %v, wantErr %v", err, c.wantErr)
 			}
@@ -186,13 +190,228 @@ func TestRenderBirdConfigComposed(t *testing.T) {
 	}
 }
 
+func TestBridgeBirdConfigDiscover(t *testing.T) {
+	cfg := bridgeConfig{
+		RouterID:       "192.0.2.1",
+		LocalASN:       65101,
+		AdvertiseTable: 42,
+		LearnTable:     10,
+		Targets: []bridgeTarget{
+			{
+				Bridge:   "br-bgp",
+				Discover: true,
+			},
+		},
+	}
+	bird := bridgeBirdConfig(cfg)
+
+	if strings.Count(bird, "protocol bgp bridge_0_discover ") != 1 {
+		t.Fatalf("expected 1 discover bgp protocol, got:\n%s", bird)
+	}
+	if strings.Count(bird, "protocol radv bridge_0_discover_radv ") != 1 {
+		t.Fatalf("expected 1 discover radv protocol, got:\n%s", bird)
+	}
+	for _, want := range []string{
+		"neighbor table peers;",
+		`interface "br-bgp";`,
+		"neighbor range fe80::/10 external;",
+		`neighbors { table peers; };`,
+		"direct;",
+		"next hop self ebgp;",
+		"extended next hop on;",
+		"require extended next hop on;",
+		"router discovery yes;",
+		"bfd on;",
+		`interface "br-bgp" { min rx interval 300 ms; min tx interval 300 ms; multiplier 3; };`,
+		`proto = "advertisements"`,
+		"bgp_med = krt_metric;",
+	} {
+		if !strings.Contains(bird, want) {
+			t.Errorf("rendered discover config missing %q:\n%s", want, bird)
+		}
+	}
+	// Unnumbered: no local / neighbor IPv4 pinning and no onlink directive.
+	for _, banned := range []string{"local 10.", "neighbor 10.", "onlink yes;"} {
+		if strings.Contains(bird, banned) {
+			t.Errorf("discover render unexpectedly emits %q:\n%s", banned, bird)
+		}
+	}
+}
+
+func TestBridgeDiscoverRadvAndBgp(t *testing.T) {
+	target := bridgeTarget{Bridge: "br-bgp", Vlan: 100, Discover: true}
+	radv := bridgeDiscoverRadv(2, target)
+	for _, want := range []string{
+		"protocol radv bridge_2_discover_radv {",
+		`interface "br-bgp.100" {`,
+		"router discovery yes;",
+		"neighbors { table peers_100; export all; };",
+	} {
+		if !strings.Contains(radv, want) {
+			t.Errorf("bridgeDiscoverRadv missing %q:\n%s", want, radv)
+		}
+	}
+	bgp := bridgeDiscoverBgp(2, 65101, "import all;", "advertisements", target)
+	for _, want := range []string{
+		"protocol bgp bridge_2_discover {",
+		`interface "br-bgp.100";`,
+		"neighbor range fe80::/10 external;",
+		"neighbors { table peers_100; };",
+		"extended next hop on;",
+		"next hop self ebgp;",
+		"bfd on;",
+		"import all;",
+	} {
+		if !strings.Contains(bgp, want) {
+			t.Errorf("bridgeDiscoverBgp missing %q:\n%s", want, bgp)
+		}
+	}
+}
+
+func TestBridgeDiscoverNeighborTables(t *testing.T) {
+	targets := []bridgeTarget{
+		{Bridge: "br-bgp", Discover: true},
+		{Bridge: "br-bgp", Vlan: 100, Discover: true},
+		{Bridge: "br-bgp", Vlan: 100, Discover: true},
+		{Bridge: "br-bgp", Vlan: 200, Discover: true},
+		{Bridge: "br-bgp", LocalIP: netip.MustParseAddr("10.0.0.1"), Peers: []types.Peer{{Address: "10.0.0.2", ASN: 65000}}},
+	}
+	got := bridgeDiscoverNeighborTables(targets)
+	if strings.Count(got, "neighbor table peers;") != 1 {
+		t.Errorf("expected one shared peers table, got:\n%s", got)
+	}
+	if !strings.Contains(got, "neighbor table peers_100;") || !strings.Contains(got, "neighbor table peers_200;") {
+		t.Errorf("expected per-VLAN neighbour tables, got:\n%s", got)
+	}
+}
+
+func TestParseBridgePeersKeys(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      string
+		want    []bridgePeersEntry
+		wantErr bool
+	}{
+		{
+			// OVS renders "discover" bare (identifier-safe) and the key bare too.
+			"un-suffixed", `{microovn-bgp-peers=discover}`,
+			[]bridgePeersEntry{{vlan: 0, value: "discover"}}, false,
+		},
+		{
+			"per-vlan", `{microovn-bgp-peers.100=discover, microovn-bgp-peers.200="65000@10.0.0.2"}`,
+			[]bridgePeersEntry{{vlan: 100, value: "discover"}, {vlan: 200, value: "65000@10.0.0.2"}}, false,
+		},
+		{
+			"multi-peer value keeps commas", `{microovn-bgp-peers="65000@10.0.0.2,65001@10.0.0.3"}`,
+			[]bridgePeersEntry{{vlan: 0, value: "65000@10.0.0.2,65001@10.0.0.3"}}, false,
+		},
+		{"empty", `{}`, nil, false},
+		{"empty suffix", `{microovn-bgp-peers.=discover}`, nil, true},
+		{"non-numeric suffix", `{microovn-bgp-peers.abc=discover}`, nil, true},
+		{"dedupes duplicate vlan", `{microovn-bgp-peers.100=discover, microovn-bgp-peers.100="65000@10.0.0.2"}`,
+			[]bridgePeersEntry{{vlan: 100, value: "discover"}}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := parseBridgePeersKeys(c.in)
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("parseBridgePeersKeys(%q) expected error, got %v", c.in, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseBridgePeersKeys(%q) error: %v", c.in, err)
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("parseBridgePeersKeys(%q) = %v, want %v", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+func TestBridgeBirdConfigPerVlan(t *testing.T) {
+	cfg := bridgeConfig{
+		RouterID:       "192.0.2.1",
+		LocalASN:       65101,
+		AdvertiseTable: 42,
+		LearnTable:     10,
+		Targets: []bridgeTarget{
+			{Bridge: "br-bgp", Vlan: 100, Discover: true},
+			{
+				Bridge:  "br-bgp",
+				Vlan:    200,
+				LocalIP: netip.MustParseAddr("10.0.1.1"),
+				Peers:   []types.Peer{{Address: "10.0.1.2", ASN: 65000}},
+			},
+		},
+	}
+	bird := bridgeBirdConfig(cfg)
+
+	for _, want := range []string{
+		"neighbor table peers_100;",
+		"protocol radv bridge_0_discover_radv {",
+		"protocol bgp bridge_0_discover {",
+		`interface "br-bgp.100";`,
+		"neighbors { table peers_100; };",
+		"protocol bgp uplink_1_peer_0 {",
+		`interface "br-bgp.200";`,
+		"neighbor 10.0.1.2 as 65000;",
+		"onlink yes;",
+	} {
+		if !strings.Contains(bird, want) {
+			t.Errorf("per-VLAN render missing %q:\n%s", want, bird)
+		}
+	}
+}
+
+func TestBridgeBirdConfigPerVlanKnobs(t *testing.T) {
+	cfg := bridgeConfig{
+		RouterID:       "192.0.2.1",
+		LocalASN:       65101,
+		AdvertiseTable: 42,
+		LearnTable:     10,
+		ImportPolicy:   importPolicy{},
+		Targets: []bridgeTarget{
+			{
+				Bridge:         "br-bgp",
+				Vlan:           100,
+				Discover:       true,
+				LocalASN:       65200,
+				AdvertiseTable: 142,
+				ImportPolicy:   importPolicy{All: true},
+				ImportSet:      true,
+			},
+		},
+	}
+	bird := bridgeBirdConfig(cfg)
+
+	for _, want := range []string{
+		"protocol kernel advertisements_100 {",
+		"kernel table 142",
+		"protocol bgp bridge_0_discover {",
+		"local as 65200;",
+		"import all;",
+		`proto = "advertisements_100"`,
+		"export filter {\n   if proto = \"advertisements_100\"",
+	} {
+		if !strings.Contains(bird, want) {
+			t.Errorf("per-VLAN knobs render missing %q:\n%s", want, bird)
+		}
+	}
+	// router-id stays chassis-global; the per-VLAN target does not emit its own.
+	if strings.Count(bird, "router id ") != 1 {
+		t.Errorf("expected a single chassis-global router id, got:\n%s", bird)
+	}
+}
+
 func TestBridgeBgpBlock(t *testing.T) {
 	target := bridgeTarget{
 		Bridge:  "br-bgp",
 		LocalIP: netip.MustParseAddr("10.0.0.1"),
 		Peers:   []types.Peer{{Address: "10.0.0.2", ASN: 65000}},
 	}
-	block := bridgeBgpBlock(3, 1, 65101, "import all;", target, target.Peers[0])
+	block := bridgeBgpBlock(3, 1, 65101, "import all;", "advertisements", target, target.Peers[0])
 	for _, want := range []string{
 		"protocol bgp uplink_3_peer_1 {",
 		`interface "br-bgp";`,

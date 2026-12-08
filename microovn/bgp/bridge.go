@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -22,6 +25,21 @@ import (
 // name in the ownership journal.
 const BgpBridgeAttachedTag = "microovn-bgp-bridge-attached"
 
+// bridgePeersDiscover is the "discover" sentinel value for the
+// microovn-bgp-peers external-id: BIRD discovers the ToR's link-local address
+// from the Router Advertisements it receives on the bridge, then spawns an
+// unnumbered IPv6 eBGP session to it (RFC 8950 extended next hop for IPv4).
+const bridgePeersDiscover = "discover"
+
+// bridgePeersKeyRegexp matches a microovn-bgp-peers[.<vlan>] external-id key
+// inside an OVS external_ids map string. OVS renders a string value bare when it
+// is identifier-safe (letters/digits/_/-/., not leading with a digit) and
+// double-quoted otherwise, so an implicit value like "discover" is bare while a
+// numbered peer list ("65000@10.0.0.2,65001@10.0.0.3", which contains '@' and
+// ',') is quoted. Group 1 is the dotted suffix ("" for the un-suffixed form),
+// group 2 its contents, group 3 the quoted value, group 4 the bare value.
+var bridgePeersKeyRegexp = regexp.MustCompile(`microovn-bgp-peers(\.([^=\s]*))?\s*=\s*(?:"([^"]*)"|([^,}]+))`)
+
 // bridgePeersJournalPrefix is the Open_vSwitch external-id key prefix (suffixed
 // by the bridge name) that records the eBGP peers microovn added on-link /32
 // routes for. Detach reads it back so it removes only those specific peer
@@ -38,11 +56,21 @@ type bridgeTarget struct {
 	// Bridge is the OVS bridge BIRD peers over (its name is both the BIRD
 	// `interface` and the dynamic-routing-port-name anchor).
 	Bridge string
+	// Vlan is the per-VLAN provider the target peers over, parsed from the
+	// ".<vlan>" suffix of the microovn-bgp-peers key. Zero is the un-suffixed
+	// (back-compat, single-provider) form; a positive value scopes the target
+	// to the <bridge>.<vlan> subinterface and a peers_<vlan> neighbour table.
+	Vlan int
 	// LocalIP is the local IPv4 transit address on the bridge (numbered, /32
-	// point-to-point on-link). The zero value means unnumbered, which is not
-	// implemented yet (structure is in place as a small extension).
+	// point-to-point on-link). The zero value means unnumbered (discover: BIRD
+	// unlocks the ToR's link-local from Router Advertisements).
 	LocalIP netip.Addr
-	// Peers are the eBGP peers from external-ids:microovn-bgp-peers.
+	// Discover is true when external-ids:microovn-bgp-peers is the "discover"
+	// sentinel: the uplink is unnumbered and BIRD discovers the ToR from its
+	// Router Advertisements instead of a declared peer.
+	Discover bool
+	// Peers are the eBGP peers from external-ids:microovn-bgp-peers (numbered
+	// only; empty for discover).
 	Peers []types.Peer
 	// Router is the anchor logical router owning the LRP (derived).
 	Router string
@@ -58,6 +86,18 @@ type bridgeTarget struct {
 	// NOT a value microovn recomputes). It is the key of the chassis-local
 	// dynamic-routing-port-mapping entry that ties the LRP to this bridge.
 	PortName string
+	// LocalASN is a per-VLAN ASN override from the bridge's
+	// microovn-bgp-asn.<vlan> external-id (0 = the chassis-global ASN).
+	LocalASN uint32
+	// AdvertiseTable is a per-VLAN advertise-table override from the bridge's
+	// microovn-bgp-advertise-table.<vlan> external-id (0 = chassis-global).
+	AdvertiseTable uint32
+	// ImportPolicy is a per-VLAN import-filter override from the bridge's
+	// microovn-bgp-import-filter.<vlan> external-id. ImportSet reports whether
+	// an override was actually declared (so "default" is distinguishable from
+	// unset).
+	ImportPolicy importPolicy
+	ImportSet    bool
 }
 
 // bridgeConfig is the resolved, chassis-wide desired bridge-peering state. It
@@ -102,39 +142,106 @@ func removeOwnedBridge(ctx context.Context, s microTypes.State, bridge string) e
 }
 
 // discoverBridgeTargets scans the local OVS DB for bridges carrying
-// external-ids:microovn-bgp-peers and resolves them into bridge targets. It
-// returns the successfully resolved targets plus every bridge carrying the
-// intent key ("tagged"), so the reconciler can tell an affirmatively-removed
-// intent (bridge no longer tagged, detach) apart from a transient resolution
-// error (bridge stays tagged, keep last-good BIRD). Bridges are chassis-local,
-// so there is no "foreign" set like the attach path.
+// external-ids:microovn-bgp-peers[.<vlan>] and resolves them into bridge
+// targets (one per provider VLAN). It returns the successfully resolved targets
+// plus every bridge carrying the intent key ("tagged"), so the reconciler can
+// tell an affirmatively-removed intent (bridge no longer tagged, detach) apart
+// from a transient resolution error (bridge stays tagged, keep last-good BIRD).
+// Bridges are chassis-local, so there is no "foreign" set like the attach path.
 func discoverBridgeTargets(ctx context.Context, s microTypes.State) (targets []bridgeTarget, tagged []string, err error) {
 	out, err := ovnCmd.VSCtl(ctx, s, "--bare", "--columns", "name", "find", "bridge")
 	if err != nil {
 		return nil, nil, err
 	}
 	for _, name := range parseOvnFind(out) {
-		peersRaw, err := VsctlGetIfExists(ctx, s, "bridge", name, "external-ids", BgpPeersKey)
+		extIDs, err := VsctlGetIfExists(ctx, s, "bridge", name, "external-ids", "")
 		if err != nil {
 			logger.Warnf("Skipping bridge-peering target %q: %v", name, err)
 			continue
 		}
-		if strings.TrimSpace(peersRaw) == "" {
+		entries, err := parseBridgePeersKeys(extIDs)
+		if err != nil {
+			logger.Warnf("Skipping bridge-peering target %q: %v", name, err)
+			continue
+		}
+		if len(entries) == 0 {
 			continue
 		}
 		tagged = append(tagged, name)
-		target, err := resolveBridgeTarget(ctx, s, name, peersRaw)
+
+		// The anchor (LRP/router/MAC/port-name) is resolved once per bridge and
+		// shared by every provider VLAN target.
+		anchor, err := resolveBridgeAnchor(ctx, s, name)
 		if err != nil {
 			logger.Warnf("Skipping bridge-peering target %q: %v", name, err)
 			continue
 		}
-		targets = append(targets, target)
+		for _, entry := range entries {
+			target, err := resolveBridgeTarget(ctx, s, name, entry.vlan, entry.value, anchor)
+			if err != nil {
+				logger.Warnf("Skipping bridge-peering target %q: %v", name, err)
+				continue
+			}
+			targets = append(targets, target)
+		}
 	}
 	return targets, tagged, nil
 }
 
-// resolveBridgeTarget resolves a single bridge carrying the peers intent into a
-// bridgeTarget.
+// bridgePeersEntry is a single microovn-bgp-peers[.<vlan>] external-id resolved
+// from a bridge: the provider VLAN (0 = un-suffixed) and its raw value.
+type bridgePeersEntry struct {
+	vlan  int
+	value string
+}
+
+// parseBridgePeersKeys parses a bridge's external_ids map string for every
+// microovn-bgp-peers[.<vlan>] key. The un-suffixed key is the back-compat,
+// single-provider form; a ".<vlan>" suffix scopes the entry to a provider VLAN.
+// The suffix must be a bare integer; an empty suffix is rejected. The returned
+// entries are unique per-VLAN (the first occurrence of a duplicated VLAN wins).
+func parseBridgePeersKeys(extIDs string) ([]bridgePeersEntry, error) {
+	matches := bridgePeersKeyRegexp.FindAllStringSubmatch(extIDs, -1)
+	var entries []bridgePeersEntry
+	seen := map[int]bool{}
+	for _, m := range matches {
+		vlan := 0
+		if m[1] != "" {
+			if m[2] == "" {
+				return nil, fmt.Errorf("%s key has an empty VLAN suffix (must be a bare integer)", BgpPeersKey)
+			}
+			v, err := strconv.Atoi(m[2])
+			if err != nil || v < 0 {
+				return nil, fmt.Errorf("%s VLAN suffix %q is not a bare integer", BgpPeersKey, m[2])
+			}
+			vlan = v
+		}
+		if seen[vlan] {
+			continue
+		}
+		seen[vlan] = true
+		value := m[3] // quoted value
+		if value == "" {
+			value = m[4] // bare (identifier-safe) value
+		}
+		if value = strings.TrimSpace(value); value != "" {
+			entries = append(entries, bridgePeersEntry{vlan: vlan, value: value})
+		}
+	}
+	return entries, nil
+}
+
+// bridgeAnchor is the per-bridge anchor state shared by every provider VLAN
+// target on a bridge.
+type bridgeAnchor struct {
+	Router     string
+	RouterPort string
+	FabricMAC  string
+	PortName   string
+}
+
+// resolveBridgeAnchor resolves the anchor LRP/router for a bridge, independent
+// of any specific provider VLAN.
 //
 // Anchor contract (forced): the anchor LRP's options:dynamic-routing-port-name
 // MUST equal the bridge name exactly. This is how Neutron ties an addressless
@@ -143,70 +250,104 @@ func discoverBridgeTargets(ctx context.Context, s microTypes.State) (targets []b
 // bridge walk. The bridge name is therefore both the `find` key and the
 // dynamic-routing-port-mapping key, so northd's route learning keys off the
 // exact same string.
-func resolveBridgeTarget(ctx context.Context, s microTypes.State, bridge, peersRaw string) (bridgeTarget, error) {
-	target := bridgeTarget{Bridge: bridge}
+func resolveBridgeAnchor(ctx context.Context, s microTypes.State, bridge string) (bridgeAnchor, error) {
+	var anchor bridgeAnchor
 
-	peers, err := types.ParsePeers(peersRaw)
-	if err != nil {
-		return target, fmt.Errorf("bridge %s has invalid %s: %w", bridge, BgpPeersKey, err)
-	}
-	if len(peers) == 0 {
-		return target, fmt.Errorf("bridge %s has no %s peers", bridge, BgpPeersKey)
-	}
-	target.Peers = peers
-
-	// The bridge name is the anchor (forced contract): find the LRP whose
-	// owner-set dynamic-routing-port-name equals it exactly.
 	lrpOut, err := ovnCmd.NBCtlCluster(ctx, s, ovnCmd.DefaultDBStateWait, "--bare", "--columns=name",
 		"find", "Logical_Router_Port", "options:dynamic-routing-port-name="+bridge)
 	if err != nil {
-		return target, err
+		return anchor, err
 	}
 	lrps := parseOvnFind(lrpOut)
 	local := chassisScopedLRPs(lrps, s.Name(), func(lrp string) (string, string, error) {
 		return resolveTargetRouter(ctx, s, lrp)
 	}, logger.Warnf)
 	if len(local) == 0 {
-		return target, fmt.Errorf("no anchor LRP for bridge %q pinned to this chassis %q", bridge, s.Name())
+		return anchor, fmt.Errorf("no anchor LRP for bridge %q pinned to this chassis %q", bridge, s.Name())
 	}
 	if len(local) > 1 {
-		return target, fmt.Errorf("multiple anchor LRPs for bridge %q pinned to this chassis %q: %v", bridge, s.Name(), local)
+		return anchor, fmt.Errorf("multiple anchor LRPs for bridge %q pinned to this chassis %q: %v", bridge, s.Name(), local)
 	}
-	target.RouterPort = local[0]
+	anchor.RouterPort = local[0]
 
 	// The port-name is read back from the LRP (owner-set), not recomputed, so
 	// the dynamic-routing-port-mapping key always matches northd's expectation.
-	pn, err := nbGetIfExists(ctx, s, "Logical_Router_Port", target.RouterPort, "options:dynamic-routing-port-name")
+	pn, err := nbGetIfExists(ctx, s, "Logical_Router_Port", anchor.RouterPort, "options:dynamic-routing-port-name")
 	if err != nil {
-		return target, err
+		return anchor, err
 	}
 	if v := strings.TrimSpace(pn); v == "" {
-		return target, fmt.Errorf("router port %s has no dynamic-routing-port-name", target.RouterPort)
+		return anchor, fmt.Errorf("router port %s has no dynamic-routing-port-name", anchor.RouterPort)
 	} else {
-		target.PortName = v
+		anchor.PortName = v
 	}
 
-	router, chassis, err := resolveTargetRouter(ctx, s, target.RouterPort)
+	router, chassis, err := resolveTargetRouter(ctx, s, anchor.RouterPort)
 	if err != nil {
-		return target, err
+		return anchor, err
 	}
 	if chassis != "" && chassis != s.Name() {
-		return target, fmt.Errorf("bridge %s anchor router %s is pinned to chassis %q", bridge, router, chassis)
+		return anchor, fmt.Errorf("bridge %s anchor router %s is pinned to chassis %q", bridge, router, chassis)
 	}
-	target.Router = router
+	anchor.Router = router
 
 	// The anchor LRP's MAC is the chassis fabric LRP the steering datapath
 	// rewrites the FIP frame's destination to.
-	mac, err := nbGetIfExists(ctx, s, "Logical_Router_Port", target.RouterPort, "mac")
+	mac, err := nbGetIfExists(ctx, s, "Logical_Router_Port", anchor.RouterPort, "mac")
 	if err != nil {
-		return target, err
+		return anchor, err
 	}
-	target.FabricMAC = strings.ToLower(strings.TrimSpace(mac))
+	anchor.FabricMAC = strings.ToLower(strings.TrimSpace(mac))
 
-	// Numbered: read the local transit IPv4 from the bridge. Unnumbered (no
-	// IPv4 peer) is deferred and reported as a skip by the caller.
-	if hasIPv4Peer(peers) {
-		local, err := bridgeIPv4(ctx, bridge)
+	return anchor, nil
+}
+
+// resolveBridgeTarget resolves a single provider VLAN target on a bridge. The
+// anchor facts are shared across every VLAN of the bridge; only the VLAN-scoped
+// peers/addressing and knobs differ per target.
+func resolveBridgeTarget(ctx context.Context, s microTypes.State, bridge string, vlan int, peersRaw string, anchor bridgeAnchor) (bridgeTarget, error) {
+	target := bridgeTarget{Bridge: bridge, Vlan: vlan}
+	target.Router = anchor.Router
+	target.RouterPort = anchor.RouterPort
+	target.FabricMAC = anchor.FabricMAC
+	target.PortName = anchor.PortName
+
+	peersRaw = strings.TrimSpace(peersRaw)
+	if peersRaw == bridgePeersDiscover {
+		// Unnumbered: BIRD discovers the ToR's link-local from RAs. No peers are
+		// declared, and no local IPv4 is read (the bridge may carry one for
+		// other reasons, but the BGP session is unnumbered).
+		target.Discover = true
+	} else {
+		// The discover sentinel is an exclusive marker: it must not be combined
+		// with a declared peer.
+		for _, c := range strings.Split(peersRaw, ",") {
+			if strings.TrimSpace(c) == bridgePeersDiscover {
+				return target, fmt.Errorf("bridge %s combines the %q sentinel with declared peers", bridge, bridgePeersDiscover)
+			}
+		}
+		peers, err := types.ParsePeers(peersRaw)
+		if err != nil {
+			return target, fmt.Errorf("bridge %s has invalid %s: %w", bridge, BgpPeersKey, err)
+		}
+		if len(peers) == 0 {
+			return target, fmt.Errorf("bridge %s has no %s peers", bridge, BgpPeersKey)
+		}
+		target.Peers = peers
+	}
+
+	// Read the per-VLAN knob overrides (numbered or discover). router-id is
+	// deliberately chassis-global and not overridable per-VLAN.
+	if target.Vlan != 0 {
+		if err := resolveBridgeVlanKnobs(ctx, s, bridge, target.Vlan, &target); err != nil {
+			return target, err
+		}
+	}
+
+	// Numbered: read the local transit IPv4 from the session interface
+	// (bridge or <bridge>.<vlan>). Discover leaves LocalIP zero (unnumbered).
+	if hasIPv4Peer(target.Peers) {
+		local, err := bridgeIPv4(ctx, bridgeSessionInterface(target))
 		if err != nil {
 			return target, err
 		}
@@ -214,6 +355,45 @@ func resolveBridgeTarget(ctx context.Context, s microTypes.State, bridge, peersR
 	}
 
 	return target, nil
+}
+
+// resolveBridgeVlanKnobs reads the per-VLAN ASN/import-filter/advertise-table
+// overrides from the bridge's external_ids.
+func resolveBridgeVlanKnobs(ctx context.Context, s microTypes.State, bridge string, vlan int, target *bridgeTarget) error {
+	suffix := "." + strconv.Itoa(vlan)
+
+	if raw, err := VsctlGetIfExists(ctx, s, "bridge", bridge, "external-ids", attachAsnKey+suffix); err != nil {
+		return err
+	} else if raw = strings.TrimSpace(raw); raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil || n == 0 {
+			return fmt.Errorf("bridge %s has invalid %s%s: %q", bridge, attachAsnKey, suffix, raw)
+		}
+		target.LocalASN = uint32(n)
+	}
+
+	if raw, err := VsctlGetIfExists(ctx, s, "bridge", bridge, "external-ids", attachAdvertiseKey+suffix); err != nil {
+		return err
+	} else if raw = strings.TrimSpace(raw); raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			return fmt.Errorf("bridge %s has invalid %s%s: %q", bridge, attachAdvertiseKey, suffix, raw)
+		}
+		target.AdvertiseTable = uint32(n)
+	}
+
+	if raw, err := VsctlGetIfExists(ctx, s, "bridge", bridge, "external-ids", attachImportKey+suffix); err != nil {
+		return err
+	} else if raw = strings.TrimSpace(raw); raw != "" {
+		imp, err := parseImportPolicy(raw)
+		if err != nil {
+			return fmt.Errorf("bridge %s has invalid %s%s: %w", bridge, attachImportKey, suffix, err)
+		}
+		target.ImportPolicy = imp
+		target.ImportSet = true
+	}
+
+	return nil
 }
 
 // chassisScopedLRPs filters candidate LRPs to those whose owning router is
@@ -272,8 +452,19 @@ func bridgeIPv4(ctx context.Context, bridge string) (netip.Addr, error) {
 // single bridge-peering uplink. Numbered is the /32 point-to-point on-link
 // mode: the peer is IPv4 and may be anywhere (not necessarily within the
 // local's /32), so there is no subnet-containment check — only that it is IPv4
-// and distinct from the local address.
-func validateBridgeAddressing(peers []types.Peer, localIP netip.Addr, localASN uint32) error {
+// and distinct from the local address. Discover (unnumbered) carries no
+// declared peers and no local IPv4; it is valid only in exactly that shape.
+func validateBridgeAddressing(peers []types.Peer, discover bool, localIP netip.Addr, localASN uint32) error {
+	if discover {
+		if len(peers) > 0 {
+			return fmt.Errorf("discover must not be combined with declared peers")
+		}
+		if localIP.IsValid() {
+			return fmt.Errorf("discover is unnumbered; the bridge must not carry a transit IPv4")
+		}
+		return nil
+	}
+
 	if len(peers) == 0 {
 		return fmt.Errorf("no %s peers", BgpPeersKey)
 	}
@@ -284,7 +475,7 @@ func validateBridgeAddressing(peers []types.Peer, localIP netip.Addr, localASN u
 	}
 
 	if !localIP.IsValid() {
-		return fmt.Errorf("unnumbered bridge-peering is not yet supported (only numbered IPv4)")
+		return fmt.Errorf("numbered bridge-peering requires a local transit IPv4; use the %q sentinel for unnumbered", bridgePeersDiscover)
 	}
 
 	for _, p := range peers {
@@ -358,16 +549,26 @@ func ownBridgeDynamicRouting(ctx context.Context, s microTypes.State, cfg bridge
 // table, the router plumbing is present and the dynamic-routing-port-mapping
 // entry maps the port-name to the bridge.
 func bridgeConverged(ctx context.Context, s microTypes.State, cfg bridgeConfig, target bridgeTarget) bool {
-	want := target.LocalIP.String() + "/32"
-	cidrs, err := ifaceIPv4CIDRs(ctx, target.Bridge)
-	if err != nil || !stringSliceContains(cidrs, want) {
-		return false
-	}
+	iface := bridgeSessionInterface(target)
 
-	for _, p := range target.Peers {
-		present, err := ifaceOnlinkRoutePresent(ctx, target.Bridge, p.Address, 0)
-		if err != nil || !present {
+	if target.Discover {
+		// Unnumbered: the local plumbing is the link being up with accept_ra=0
+		// (so the kernel never installs an RA-derived default).
+		if acceptRa, err := ifaceAcceptRa(iface); err != nil || strings.TrimSpace(acceptRa) != "0" {
 			return false
+		}
+	} else {
+		want := target.LocalIP.String() + "/32"
+		cidrs, err := ifaceIPv4CIDRs(ctx, iface)
+		if err != nil || !stringSliceContains(cidrs, want) {
+			return false
+		}
+
+		for _, p := range target.Peers {
+			present, err := ifaceOnlinkRoutePresent(ctx, iface, p.Address, 0)
+			if err != nil || !present {
+				return false
+			}
 		}
 	}
 
@@ -440,8 +641,10 @@ func bridgeUplink(ctx context.Context, s microTypes.State, cfg bridgeConfig, tar
 	if err := addOwnedBridge(ctx, s, target.Bridge); err != nil {
 		return err
 	}
-	if err := ownBridgePeers(ctx, s, target.Bridge, target.Peers); err != nil {
-		return err
+	if !target.Discover {
+		if err := ownBridgePeers(ctx, s, target.Bridge, target.Peers); err != nil {
+			return err
+		}
 	}
 
 	if err := ownBridgeDynamicRouting(ctx, s, cfg, target); err != nil {
@@ -465,25 +668,58 @@ func bridgeUplink(ctx context.Context, s microTypes.State, cfg bridgeConfig, tar
 // use `ip route replace`, which is idempotent. `ip route replace` requires the
 // device to be up, so the bridge is brought up first.
 func bridgeAddress(ctx context.Context, s microTypes.State, target bridgeTarget) error {
-	if _, err := shared.RunCommand(ctx, "ip", "link", "set", "dev", target.Bridge, "up"); err != nil {
-		return fmt.Errorf("failed to bring up %s: %w", target.Bridge, err)
+	iface := bridgeSessionInterface(target)
+
+	if _, err := shared.RunCommand(ctx, "ip", "link", "set", "dev", iface, "up"); err != nil {
+		return fmt.Errorf("failed to bring up %s: %w", iface, err)
+	}
+
+	if target.Discover {
+		// stop the kernel installing an RA-derived default route on the session
+		// interface; BIRD's router discovery reads RAs off the raw socket and
+		// does not need (or want) the kernel to act on them.
+		if err := setIfaceAcceptRa(ctx, iface); err != nil {
+			return err
+		}
+		return nil
 	}
 
 	want := target.LocalIP.String() + "/32"
-	cidrs, err := ifaceIPv4CIDRs(ctx, target.Bridge)
+	cidrs, err := ifaceIPv4CIDRs(ctx, iface)
 	if err != nil {
 		return err
 	}
 	if !stringSliceContains(cidrs, want) {
-		if _, err := shared.RunCommand(ctx, "ip", "addr", "add", want, "dev", target.Bridge); err != nil {
-			return fmt.Errorf("failed to add %s to %s: %w", want, target.Bridge, err)
+		if _, err := shared.RunCommand(ctx, "ip", "addr", "add", want, "dev", iface); err != nil {
+			return fmt.Errorf("failed to add %s to %s: %w", want, iface, err)
 		}
 	}
 
 	for _, p := range target.Peers {
-		if _, err := shared.RunCommand(ctx, "ip", "route", "replace", p.Address+"/32", "dev", target.Bridge); err != nil {
-			return fmt.Errorf("failed to add on-link route to peer %s on %s: %w", p.Address, target.Bridge, err)
+		if _, err := shared.RunCommand(ctx, "ip", "route", "replace", p.Address+"/32", "dev", iface); err != nil {
+			return fmt.Errorf("failed to add on-link route to peer %s on %s: %w", p.Address, iface, err)
 		}
+	}
+	return nil
+}
+
+// ifaceAcceptRa reads the accept_ra sysctl for iface. It is read from procfs (not
+// sysctl) so an interface name containing dots (a VLAN subinterface) is treated
+// as a literal path component rather than a sysctl key separator.
+func ifaceAcceptRa(iface string) (string, error) {
+	data, err := os.ReadFile(filepath.Join("/proc/sys/net/ipv6/conf", iface, "accept_ra"))
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// setIfaceAcceptRa disables the kernel's RA processing on iface, so an
+// RA-derived default route is never installed on the bridge-peering link.
+func setIfaceAcceptRa(ctx context.Context, iface string) error {
+	path := filepath.Join("/proc/sys/net/ipv6/conf", iface, "accept_ra")
+	if err := os.WriteFile(path, []byte("0"), 0o644); err != nil {
+		return fmt.Errorf("failed to set accept_ra=0 on %s: %w", iface, err)
 	}
 	return nil
 }
@@ -624,11 +860,34 @@ func bridgeMappingIsOurs(ctx context.Context, s microTypes.State, bridge string)
 	return mappingContains(mapping, bridge, bridge), nil
 }
 
+// bridgeExportFilter renders the BGP export filter body shared by the numbered
+// and discover bridge-peering renders: it advertises only the owner-produced /32
+// advertisement routes (preserving their kernel metric as MED), read from the
+// named advertisements kernel protocol, to the peer.
+func bridgeExportFilter(advProto string) string {
+	return fmt.Sprintf(`   if proto = %q && net.len = 32 && defined(krt_metric) then {
+    bgp_med = krt_metric;
+    accept;
+   }
+   reject;`, advProto)
+}
+
+// bridgeAdvertiseProto returns the name of the advertisements kernel protocol a
+// bridge target's export filter reads from: the shared "advertisements" name,
+// or a per-VLAN "advertisements_<vlan>" when the target overrides the
+// advertise table.
+func bridgeAdvertiseProto(target bridgeTarget, advertise uint32) string {
+	if target.AdvertiseTable != 0 && target.AdvertiseTable != advertise {
+		return fmt.Sprintf("advertisements_%d", target.Vlan)
+	}
+	return "advertisements"
+}
+
 // bridgeBgpBlock renders one numbered bridge-peering BGP session. It mirrors the
 // attach numbered block but runs in the main namespace (no `vrf` directive) and
 // pins the peer with `interface` + `onlink yes` because the local is a /32
 // point-to-point address with no shared subnet.
-func bridgeBgpBlock(i, j int, localASN uint32, importLine string, target bridgeTarget, p types.Peer) string {
+func bridgeBgpBlock(i, j int, localASN uint32, importLine, advProto string, target bridgeTarget, p types.Peer) string {
 	return fmt.Sprintf(`protocol bgp uplink_%d_peer_%d {
  interface "%s";
  local as %d;
@@ -639,16 +898,138 @@ func bridgeBgpBlock(i, j int, localASN uint32, importLine string, target bridgeT
   next hop self;
   %s
   export filter {
-   if proto = "advertisements" && net.len = 32 && defined(krt_metric) then {
-    bgp_med = krt_metric;
-    accept;
-   }
-   reject;
+%s
   };
  };
  bfd { passive yes; };
 }
-`, i, j, target.Bridge, localASN, target.LocalIP, p.Address, p.ASN, importLine)
+`, i, j, bridgeSessionInterface(target), localASN, target.LocalIP, p.Address, p.ASN, importLine, bridgeExportFilter(advProto))
+}
+
+// bridgeSessionInterface returns the Linux interface a bridge target runs BIRD
+// on: the bridge itself (Vlan 0) or its <bridge>.<vlan> subinterface.
+func bridgeSessionInterface(target bridgeTarget) string {
+	if target.Vlan == 0 {
+		return target.Bridge
+	}
+	return fmt.Sprintf("%s.%d", target.Bridge, target.Vlan)
+}
+
+// bridgeDiscoverPeersTable returns the BIRD neighbour-table name a discover
+// target publishes/discovery peers in: the shared "peers" table for the
+// un-suffixed form, or a per-VLAN "peers_<vlan>" table.
+func bridgeDiscoverPeersTable(target bridgeTarget) string {
+	if target.Vlan == 0 {
+		return "peers"
+	}
+	return fmt.Sprintf("peers_%d", target.Vlan)
+}
+
+// bridgeDiscoverRadv renders one radv protocol that does router discovery on a
+// discover target's session interface (learning the ToR's link-local from its
+// Router Advertisements) and publishes the discovered peers into the target's
+// neighbour table. Its protocol name is distinct from the feeding BGP protocol's
+// (bridge_%d_discover) — two protocols cannot share a name, which BIRD rejects.
+func bridgeDiscoverRadv(i int, target bridgeTarget) string {
+	return fmt.Sprintf(`protocol radv bridge_%d_discover_radv {
+ interface %q {
+  router discovery yes;
+  max ra interval 4;
+  min ra interval 3;
+ };
+ neighbors { table %s; export all; };
+}
+`, i, bridgeSessionInterface(target), bridgeDiscoverPeersTable(target))
+}
+
+// bridgeDiscoverBgp renders one unnumbered IPv6 eBGP session for a discover
+// target. It is keyed off the radv-discovered peers in the target's neighbour
+// table and carries IPv4 NLRI via RFC 8950 extended next hop, rewriting the
+// next hop to the session-source link-local (next hop self ebgp) so a ToR sees
+// the session-source link-local as the IPv4 next hop.
+func bridgeDiscoverBgp(i int, localASN uint32, importLine, advProto string, target bridgeTarget) string {
+	return fmt.Sprintf(`protocol bgp bridge_%d_discover {
+ interface %q;
+ local as %d;
+ neighbor range fe80::/10 external;
+ dynamic name "bridge_%d_discover_";
+ neighbors { table %s; };
+ direct;
+ ipv4 {
+  next hop self ebgp;
+  extended next hop on;
+  require extended next hop on;
+  %s
+  export filter {
+%s
+  };
+ };
+ bfd on;
+}
+`, i, bridgeSessionInterface(target), localASN, i, bridgeDiscoverPeersTable(target), importLine, bridgeExportFilter(advProto))
+}
+
+// bridgeDiscoverNeighborTables renders the `neighbor table` declarations for
+// every distinct discover neighbour table (the shared "peers" table is emitted
+// once; each VLAN gets its own peers_<vlan> table).
+func bridgeDiscoverNeighborTables(targets []bridgeTarget) string {
+	seen := map[string]bool{}
+	var b strings.Builder
+	for _, t := range targets {
+		if !t.Discover {
+			continue
+		}
+		table := bridgeDiscoverPeersTable(t)
+		if seen[table] {
+			continue
+		}
+		seen[table] = true
+		fmt.Fprintf(&b, "neighbor table %s;\n", table)
+	}
+	return b.String()
+}
+
+// bridgeOverrideAdvertisements renders one advertisements kernel protocol per
+// per-VLAN advertise-table override (target.AdvertiseTable != 0 and != the
+// chassis advertise table). Each reads the /32 advertisement routes its BGP
+// sessions advertise; the advertise==learn collapse does not apply to an
+// override table, so it exports nothing.
+func bridgeOverrideAdvertisements(targets []bridgeTarget, advertise uint32) string {
+	seen := map[uint32]bool{}
+	var b strings.Builder
+	for _, t := range targets {
+		if t.AdvertiseTable == 0 || t.AdvertiseTable == advertise || seen[t.AdvertiseTable] {
+			continue
+		}
+		seen[t.AdvertiseTable] = true
+		fmt.Fprintf(&b, `protocol kernel %s {
+ kernel table %d;
+ learn;
+ ipv4 { import filter { if net.len = 32 then accept; reject; }; export none; };
+}
+`, bridgeAdvertiseProto(t, advertise), t.AdvertiseTable)
+	}
+	return b.String()
+}
+
+// bridgeDiscoverBfdInterfaces renders the software-BFD interface blocks for the
+// discover session interfaces (300 ms x 3, so a slow ToR link-local discovery
+// does not flap the session). Each interface is emitted once.
+func bridgeDiscoverBfdInterfaces(targets []bridgeTarget) string {
+	seen := map[string]bool{}
+	var b strings.Builder
+	for _, t := range targets {
+		if !t.Discover {
+			continue
+		}
+		iface := bridgeSessionInterface(t)
+		if seen[iface] {
+			continue
+		}
+		seen[iface] = true
+		fmt.Fprintf(&b, " interface %q { min rx interval 300 ms; min tx interval 300 ms; multiplier 3; };\n", iface)
+	}
+	return b.String()
 }
 
 // bridgeBirdConfig renders the BIRD configuration for a standalone (bridge-only)

@@ -314,7 +314,7 @@ func ReconcileAttach(ctx context.Context, s microTypes.State) error {
 	// bridgeUplink (which journals ownership itself).
 	var convergedBridge []bridgeTarget
 	for _, t := range bridgeTargets {
-		if err := validateBridgeAddressing(t.Peers, t.LocalIP, asn); err != nil {
+		if err := validateBridgeAddressing(t.Peers, t.Discover, t.LocalIP, asn); err != nil {
 			logger.Warnf("bridge-peering addressing invalid for %s: %v", t.Bridge, err)
 			continue
 		}
@@ -372,7 +372,7 @@ func ReconcileAttach(ctx context.Context, s microTypes.State) error {
 	// fatal.
 	var steerBridges []steerBridge
 	for _, t := range convergedBridge {
-		steerBridges = append(steerBridges, steerBridge{Name: t.Bridge, IPv4: t.LocalIP, FabricLRPMAC: t.FabricMAC})
+		steerBridges = append(steerBridges, steerBridge{Name: t.Bridge, Vlan: t.Vlan, IPv4: t.LocalIP, FabricLRPMAC: t.FabricMAC})
 	}
 	if err := reconcileInterconnect(ctx, s, steerBridges); err != nil {
 		logger.Warnf("Failed to reconcile interconnect: %v", err)

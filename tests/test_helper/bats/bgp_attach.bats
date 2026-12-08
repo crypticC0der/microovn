@@ -331,6 +331,14 @@ bgp_attach_register_test_functions() {
     bats_test_function \
         --description "Bridge-peering FIP data path: steering, interconnect and ToR<->FIP ping" \
         -- attach_bridge_peering_interconnect
+
+    bats_test_function \
+        --description "Unnumbered bridge-peering via the discover sentinel" \
+        -- attach_bridge_peering_discover
+
+    bats_test_function \
+        --description "Multiple provider VLANs on one bridge (numbered + discover)" \
+        -- attach_bridge_peering_per_vlan
 }
 
 # attach_external_router
@@ -1138,14 +1146,15 @@ attach_bridge_peering_interconnect() {
     echo "# ($chassis) Waiting on default route learned into the learn table $learn_table" >&3
     wait_until "attach_default_route $chassis $learn_table" false 60
 
-    echo "# ($chassis) Waiting for the interconnect bridge" >&3
-    wait_until "interconnect_bridge_exists $chassis" false 60
+    echo "# ($chassis) Waiting for the collapsed provider mapping + fabric mapping" >&3
+    # Bridge-peering collapses the interconnect onto the operator bridge: no
+    # NIC-less microovn-ic bridge is created, and the provider physnet is
+    # registered against br-bgp (alongside the operator's fabric physnet).
+    wait_until "interconnect_bridge_gone $chassis" false 10
 
-    # The mapping must carry the interconnect physnet entry microovn added while
-    # preserving the operator's fabric physnet -> br-bgp entry.
     run lxc_exec "$chassis" "microovn.ovs-vsctl get Open_vSwitch . external-ids:ovn-bridge-mappings"
     assert_success
-    assert_output --partial "$provider_physnet:microovn-ic"
+    assert_output --partial "$provider_physnet:$bridge"
     assert_output --partial "$physnet:$bridge"
 
     echo "# ($chassis) Waiting for the fabric localnet patch + steering flows on $bridge" >&3
@@ -1189,8 +1198,12 @@ attach_bridge_peering_interconnect() {
     # The steering flows are removed on bridge detach.
     wait_until "bridge_steer_gone $chassis $bridge" false 60
 
-    # With no intents left, the interconnect bridge is torn down too.
-    wait_until "interconnect_bridge_gone $chassis" false 60
+    # With no intents left, the provider mapping entry is removed (the fabric
+    # entry the operator owns stays); no interconnect bridge is created to tear
+    # down in the bridge-peering path.
+    wait_until "interconnect_bridge_gone $chassis" false 10
+    run lxc_exec "$chassis" "microovn.ovs-vsctl get Open_vSwitch . external-ids:ovn-bridge-mappings"
+    refute_output --partial "$provider_physnet:$bridge"
 
     # The operator's bridge IPv4 survives detach.
     attach_bridge_ipv4_present "$chassis" "$bridge" "$transit_host/32"
@@ -1327,6 +1340,253 @@ attach_interconnect() {
         microovn.ovn-nbctl ls-del $ic_switch || true; \
         microovn.ovn-nbctl ls-del $provider_switch || true" || true
     lxc_exec "$chassis" "microovn.ovs-vsctl del-br $bridge" || true
+}
+
+# attach_discover_bgp_established CONTAINER — the bridge discover BGP protocol
+# (and its dynamically-spawned ToR session, named bridge_*_discover_*) has at
+# least one Established session.
+attach_discover_bgp_established() {
+    local container=$1; shift
+    lxc_exec "$container" \
+        "microovn.birdc show protocols | grep -qE 'bridge_[0-9]+_discover.*Established'"
+}
+
+# frr_nexthop_is PEER PREFIX NEXTHOP — the FRR peer has a BGP route to PREFIX
+# whose next hop is NEXTHOP.
+frr_nexthop_is() {
+    local peer=$1; shift
+    local prefix=$1; shift
+    local nexthop=$1; shift
+    lxc_exec "$peer" "vtysh -c 'show bgp ipv4 unicast $prefix' | grep -F \"$nexthop\""
+}
+
+# attach_bridge_peering_discover
+#
+# The unnumbered bridge-peering datapath: the bridge carries
+# microovn-bgp-peers=discover (no declared peer, no bridge IPv4), BIRD runs a
+# radv peer-discovery chain on the bridge, discovers the FRR ToR's link-local
+# from its Router Advertisements and spawns an unnumbered IPv6 eBGP session
+# carrying IPv4 over RFC 8950 extended next hop. Asserts Established + the FRR
+# peer receives the advertised route with the session-source link-local as next
+# hop, then a clean detach on external-id removal.
+attach_bridge_peering_discover() {
+    local chassis="$TEST_CONTAINER"
+    local tor_asn=4200000100
+    local host_asn=4210000001
+    local router_id=192.0.2.1
+    local bridge=br-bgp
+    local lr=lr-ext
+    local lrp=lrp-ext
+
+    # Defensive: clear any leftover owner topology from a prior fixture so the
+    # externally-owned bridge/LR created below don't collide.
+    lxc_exec "$chassis" "microovn.ovs-vsctl --if-exists del-br $bridge" || true
+    lxc_exec "$chassis" "microovn.ovn-nbctl --if-exists lr-del $lr" || true
+
+    lxc_exec "$BGP_PEER" "ip link set $BGP_CONTAINER_INT_IFACE up"
+    wait_until "attach_peer_link_local_is_set $BGP_PEER $BGP_CONTAINER_INT_IFACE" false 30
+    frr_start_bgp_unnumbered "$BGP_PEER" "$tor_asn" "$BGP_CONTAINER_INT_IFACE"
+    frr_send_ra "$BGP_PEER" "$BGP_CONTAINER_INT_IFACE" "2001:db8:eb::/64"
+
+    echo "# ($chassis) Creating the owner peering bridge (discover sentinel)" >&3
+    lxc_exec "$chassis" "microovn.ovs-vsctl add-br $bridge"
+    lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge $OVN_CONTAINER_INT_IFACE"
+    lxc_exec "$chassis" "ip link set $bridge up"
+    lxc_exec "$chassis" "microovn.ovs-vsctl set bridge $bridge external-ids:microovn-bgp-peers=discover"
+
+    echo "# ($chassis) Creating the addressless anchor LRP" >&3
+    lxc_exec "$chassis" \
+        "microovn.ovn-nbctl \
+            lr-add $lr \
+            -- set Logical_Router $lr options:chassis=$chassis \
+            -- lrp-add $lr $lrp 02:00:00:00:00:02 \
+            -- set Logical_Router_Port $lrp options:dynamic-routing-port-name=$bridge"
+
+    lxc_exec "$chassis" "microovn.ovs-vsctl set Open_vSwitch . external-ids:microovn-bgp-asn=$host_asn"
+    lxc_exec "$chassis" "microovn.ovs-vsctl set Open_vSwitch . external-ids:microovn-bgp-router-id=$router_id"
+
+    echo "# ($chassis) Waiting for the discover session to establish" >&3
+    wait_until "attach_discover_bgp_established $chassis" false 60
+
+    # accept_ra=0 on the link so no RA-derived kernel default is installed, and
+    # the rendered config carries the RFC 8950 extended next hop + next hop self.
+    run lxc_exec "$chassis" "cat /proc/sys/net/ipv6/conf/$bridge/accept_ra"
+    assert_output --regexp '^0$'
+    run lxc_exec "$chassis" \
+        "grep -q 'extended next hop on' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'next hop self ebgp' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'protocol radv bridge_0_discover_radv' /var/snap/microovn/common/data/bird/bird.conf"
+    assert_success
+
+    # Prove the export path: drop a chassis-local /32 and assert the FRR peer
+    # receives it with the session-source (bridge) link-local as the next hop.
+    local advertised_ip=172.16.99.99
+    local bridge_ll
+    bridge_ll=$(attach_peer_link_local "$chassis" "$bridge")
+    lxc_exec "$chassis" "ip route add $advertised_ip/32 dev lo table 42 metric 50"
+    echo "# ($BGP_PEER) Waiting to receive $advertised_ip/32 over BGP" >&3
+    wait_until "container_has_ipv4_route $BGP_PEER $advertised_ip $BGP_CONTAINER_INT_IFACE" false 60
+    wait_until "frr_nexthop_is $BGP_PEER $advertised_ip $bridge_ll" false 60
+    lxc_exec "$chassis" "ip route del $advertised_ip/32 table 42"
+
+    echo "# ($chassis) Removing the discover intent to detach" >&3
+    lxc_exec "$chassis" "microovn.ovs-vsctl remove bridge $bridge external-ids microovn-bgp-peers"
+    wait_until "attach_bird_config_gone $chassis" false 30
+}
+
+# attach_bridge_peering_per_vlan
+#
+# Two provider VLANs on one operator bridge: VLAN 100 unnumbered via discover and
+# VLAN 200 numbered IPv4. Asserts two BIRD BGP instances (bridge_0_discover +
+# uplink_1_peer_0), each bound to its <bridge>.<vlan> interface, both
+# Established, with the per-VLAN next hops.
+attach_bridge_peering_per_vlan() {
+    local chassis="$TEST_CONTAINER"
+    local tor_asn=4200000100
+    local host_asn=4210000001
+    local router_id=192.0.2.1
+    local bridge=br-bgp
+    local lr=lr-ext
+    local lrp=lrp-ext
+    local transit_host=10.0.1.1
+    local transit_peer=10.0.1.2
+    local tor_ns=tor
+    local tor_trunk=tor-trunk
+    local tor_peer=tor-peer
+    local chassis_ll
+
+    # Defensive: clear any leftover owner topology or emulated ToR from a prior
+    # fixture so the externally-owned bridge/LR and the netns/veth created below
+    # don't collide.
+    lxc_exec "$chassis" "microovn.ovs-vsctl --if-exists del-br $bridge" || true
+    lxc_exec "$chassis" "microovn.ovn-nbctl --if-exists lr-del $lr" || true
+    lxc_exec "$chassis" "ip netns del $tor_ns 2>/dev/null; ip link del $tor_trunk 2>/dev/null; true" || true
+
+    echo "# ($chassis) Creating the operator bridge with two provider VLAN intents" >&3
+    lxc_exec "$chassis" "microovn.ovs-vsctl add-br $bridge"
+    lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge $OVN_CONTAINER_INT_IFACE"
+    lxc_exec "$chassis" "ip link set $bridge up"
+    # VLAN 100 discovers the ToR; VLAN 200 is a numbered /32 point-to-point.
+    lxc_exec "$chassis" "microovn.ovs-vsctl set bridge $bridge external-ids:microovn-bgp-peers.100=discover"
+    lxc_exec "$chassis" "microovn.ovs-vsctl set bridge $bridge external-ids:microovn-bgp-peers.200=$tor_asn@$transit_peer"
+    # The provider VLAN subinterfaces are OVS *internal* ports with a tag (the
+    # OVS-native way to expose a per-VLAN access interface); a Linux vlan device
+    # on top of an OVS bridge is not switched through by OVS.
+    lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge $bridge.100 tag=100 -- set interface $bridge.100 type=internal && ip link set $bridge.100 up" || true
+    lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge $bridge.200 tag=200 -- set interface $bridge.200 type=internal && ip link set $bridge.200 up && ip addr add $transit_host/32 dev $bridge.200" || true
+
+    # The ToR is emulated INSIDE the chassis with a network namespace + veth pair,
+    # so no VLAN-tagged frame crosses the host LXD bridge (whose vlan_filtering
+    # silently drops them). One veth end becomes a trunk port (trunks=100,200)
+    # on br-bgp, so the tagged provider traffic is switched to the per-VLAN
+    # internal ports entirely inside the container; the other end is homed in
+    # $tor_ns and carries the provider VLANs as Linux VLAN subinterfaces: .100
+    # (unnumbered discovery) and .200 (numbered IPv4). The .100 interface is
+    # assigned an address in 2001:db8:eb::/64 so BIRD's radv advertises that
+    # prefix in its RAs (radv only announces prefixes assigned to an interface),
+    # and the .200 interface gets the on-link route to the transit host so the
+    # ToR kernel answers the chassis's ARP for the numbered peer.
+    wait_until "attach_peer_link_local_is_set $chassis $bridge.100" false 30
+    chassis_ll=$(attach_peer_link_local "$chassis" "$bridge.100")
+    echo "# ($chassis) $bridge.100 link-local is $chassis_ll" >&3
+
+    lxc_exec "$chassis" "ip netns add $tor_ns"
+    lxc_exec "$chassis" "ip link add $tor_trunk type veth peer name $tor_peer"
+    lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge $tor_trunk"
+    lxc_exec "$chassis" "microovn.ovs-vsctl set port $tor_trunk trunks=100,200"
+    lxc_exec "$chassis" "ip link set $tor_trunk up"
+    lxc_exec "$chassis" "ip link set $tor_peer netns $tor_ns"
+    lxc_exec "$chassis" "ip netns exec $tor_ns ip link set lo up && \
+        ip netns exec $tor_ns ip link set $tor_peer up && \
+        ip netns exec $tor_ns ip link add link $tor_peer name $tor_peer.100 type vlan id 100 && \
+        ip netns exec $tor_ns ip link add link $tor_peer name $tor_peer.200 type vlan id 200 && \
+        ip netns exec $tor_ns ip link set $tor_peer.100 up && \
+        ip netns exec $tor_ns ip link set $tor_peer.200 up && \
+        ip netns exec $tor_ns ip addr add $transit_peer/32 dev $tor_peer.200 && \
+        ip netns exec $tor_ns ip route add $transit_host/32 dev $tor_peer.200 && \
+        ip netns exec $tor_ns ip addr add 2001:db8:eb::1/64 dev $tor_peer.100"
+
+    # A second, standalone BIRD instance (from the microovn snap) plays the ToR
+    # inside the netns. On .100 it advertises Router Advertisements (radv only
+    # announces prefixes assigned to the interface, so 2001:db8:eb::/64 was put
+    # there above) AND actively initiates the unnumbered eBGP session to the
+    # chassis bridge's link-local (mirroring FRR, which actively connects); the
+    # chassis's discover BGP listens for that inbound session. On .200 it runs
+    # the numbered eBGP session.
+    cat <<EOF | lxc_exec "$chassis" "cat > /tmp/tor-bird.conf"
+log stderr all;
+router id 192.0.2.2;
+
+protocol device {
+    scan time 5;
+}
+
+protocol direct {
+    ipv4;
+    ipv6;
+}
+
+protocol radv tor_radv {
+    interface "$tor_peer.100" {
+        min ra interval 3;
+        max ra interval 4;
+    };
+}
+
+protocol bgp tor_discover {
+    local as $tor_asn;
+    neighbor $chassis_ll as $host_asn;
+    interface "$tor_peer.100";
+    direct;
+    ipv4 {
+        extended next hop on;
+        import all;
+        export none;
+    };
+}
+
+protocol bgp tor_numbered {
+    local as $tor_asn;
+    local $transit_peer;
+    neighbor $transit_host as $host_asn;
+    interface "$tor_peer.200";
+    onlink yes;
+    ipv4 {
+        next hop self;
+        import all;
+        export none;
+    };
+}
+EOF
+    lxc_exec "$chassis" "ip netns exec $tor_ns /snap/microovn/current/usr/sbin/bird -c /tmp/tor-bird.conf -s /tmp/tor-bird.ctl -P /tmp/tor-bird.pid -f > /tmp/tor-bird.log 2>&1 & echo \$! > /tmp/tor-bird.shellpid"
+
+    echo "# ($chassis) Creating the addressless anchor LRP for $bridge" >&3
+    lxc_exec "$chassis" \
+        "microovn.ovn-nbctl \
+            lr-add $lr \
+            -- set Logical_Router $lr options:chassis=$chassis \
+            -- lrp-add $lr $lrp 02:00:00:00:00:02 \
+            -- set Logical_Router_Port $lrp options:dynamic-routing-port-name=$bridge"
+
+    lxc_exec "$chassis" "microovn.ovs-vsctl set Open_vSwitch . external-ids:microovn-bgp-asn=$host_asn"
+    lxc_exec "$chassis" "microovn.ovs-vsctl set Open_vSwitch . external-ids:microovn-bgp-router-id=$router_id"
+
+    echo "# ($chassis) Waiting for both BGP instances to establish" >&3
+    wait_until "attach_discover_bgp_established $chassis" false 60
+    wait_until "attach_protocol_established $chassis uplink_1_peer_0" false 60
+
+    # Two BIRD BGP instances, one per VLAN, bound to their VLAN subinterface and
+    # per-VLAN neighbour table.
+    run lxc_exec "$chassis" "grep -c 'protocol bgp ' /var/snap/microovn/common/data/bird/bird.conf"
+    assert_output --regexp '^2$'
+    run lxc_exec "$chassis" \
+        "grep -q 'neighbor table peers_100;' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'interface \"$bridge.100\";' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'interface \"$bridge.200\";' /var/snap/microovn/common/data/bird/bird.conf"
+    assert_success
+
+    echo "# ($chassis) Removing the per-VLAN intents to detach" >&3
+    lxc_exec "$chassis" "microovn.ovs-vsctl remove bridge $bridge external-ids microovn-bgp-peers.100 microovn-bgp-peers.200"
+    wait_until "attach_bird_config_gone $chassis" false 30
+
+    # Tear down the emulated ToR so no netns/veth survives into the next fixture.
+    lxc_exec "$chassis" "kill \$(cat /tmp/tor-bird.shellpid) 2>/dev/null; ip netns del $tor_ns 2>/dev/null; microovn.ovs-vsctl --if-exists del-port $bridge $tor_trunk 2>/dev/null; ip link del $tor_trunk 2>/dev/null; true" || true
 }
 
 bgp_attach_register_test_functions

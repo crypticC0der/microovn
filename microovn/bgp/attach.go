@@ -1742,6 +1742,9 @@ func renderBirdConfig(attach *attachConfig, bridge *bridgeConfig) string {
 	if underlay != nil {
 		b.WriteString(underlayBfdInterfaces(*underlay))
 	}
+	if bridge != nil {
+		b.WriteString(bridgeDiscoverBfdInterfaces(bridge.Targets))
+	}
 	b.WriteString("}\n")
 
 	// Shared advertisements kernel protocol. The import is always the /32s the
@@ -1865,15 +1868,34 @@ protocol kernel bridge_learn {
 		}
 	}
 
-	// Bridge-peering BGP sessions (indices offset after the attach targets).
+	// Bridge-peering BGP sessions (indices offset after the attach targets). A
+	// numbered target renders one session per declared peer; a discover target
+	// renders a per-VLAN radv peer-discovery chain feeding one unnumbered eBGP
+	// session. Per-VLAN ASN/import-filter/advertise-table overrides are honoured
+	// per target; router-id stays chassis-global.
 	if bridge != nil {
 		offset := 0
 		if attach != nil {
 			offset = len(attach.Targets)
 		}
+		b.WriteString(bridgeOverrideAdvertisements(bridge.Targets, advertise))
+		b.WriteString(bridgeDiscoverNeighborTables(bridge.Targets))
 		for i, target := range bridge.Targets {
+			targetASN := localASN
+			if target.LocalASN != 0 {
+				targetASN = target.LocalASN
+			}
+			targetImport := importLine
+			if target.ImportSet {
+				targetImport = target.ImportPolicy.importLine()
+			}
+			advProto := bridgeAdvertiseProto(target, advertise)
 			for j, p := range target.Peers {
-				fmt.Fprintf(&b, "%s\n", bridgeBgpBlock(offset+i, j, localASN, importLine, target, p))
+				fmt.Fprintf(&b, "%s\n", bridgeBgpBlock(offset+i, j, targetASN, targetImport, advProto, target, p))
+			}
+			if target.Discover {
+				fmt.Fprintf(&b, "%s\n", bridgeDiscoverRadv(offset+i, target))
+				fmt.Fprintf(&b, "%s\n", bridgeDiscoverBgp(offset+i, targetASN, targetImport, advProto, target))
 			}
 		}
 	}

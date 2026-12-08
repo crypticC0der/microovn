@@ -3,6 +3,7 @@ package bgp
 import (
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -124,8 +125,9 @@ func TestInterconnectFlows(t *testing.T) {
 
 func TestBridgeSteerFlows(t *testing.T) {
 	// nic=1 (physical NIC on the operator bridge), fabricPatch=44 (fabric localnet
-	// patch on the operator bridge), transit IPv4 10.0.0.1/32, fabric LRP MAC.
-	got := bridgeSteerFlows(1, 44, netip.MustParseAddr("10.0.0.1"), "02:00:00:00:00:02")
+	// patch on the operator bridge), transit IPv4 10.0.0.1/32, fabric LRP MAC,
+	// no provider patch (un-suffixed single-provider).
+	got := bridgeSteerFlows(1, 44, 0, netip.MustParseAddr("10.0.0.1"), "02:00:00:00:00:02", "", 0)
 	want := []string{
 		"cookie=0x6d6963726f706f63,priority=1000,ip,in_port=1,nw_dst=10.0.0.1/32,actions=NORMAL",
 		"cookie=0x6d6963726f706f63,priority=1000,ipv6,in_port=1,ipv6_dst=fe80::/10,actions=NORMAL",
@@ -138,12 +140,67 @@ func TestBridgeSteerFlows(t *testing.T) {
 	}
 }
 
+func TestBridgeSteerFlowsPerVlan(t *testing.T) {
+	// A numbered per-VLAN provider (vlan 100) adds provider steering at priority
+	// 950 (dl_vlan + strip_vlan + mod_dl_dst to the provider ingress MAC), above
+	// the blanket fabric steer (900).
+	got := bridgeSteerFlows(1, 44, 45, netip.MustParseAddr("10.0.0.1"), "02:00:00:00:00:02", "02:00:00:00:00:03", 100)
+
+	hasSubstr := func(substr string) bool {
+		for _, f := range got {
+			if strings.Contains(f, substr) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{
+		"priority=950,ip,dl_vlan=100,in_port=1,actions=strip_vlan,mod_dl_dst:02:00:00:00:00:03,output:45",
+		"priority=950,ipv6,dl_vlan=100,in_port=1,actions=strip_vlan,mod_dl_dst:02:00:00:00:00:03,output:45",
+		"priority=950,in_port=45,actions=output:1",
+		"priority=900,ip,in_port=1,actions=mod_dl_dst:02:00:00:00:00:02,output:44",
+	} {
+		if !hasSubstr(want) {
+			t.Errorf("per-VLAN steer missing %q: %v", want, got)
+		}
+	}
+	// Provider steer (950) outranks the blanket steer (900).
+	firstBlanket := -1
+	firstProvider := -1
+	for i, f := range got {
+		if firstBlanket == -1 && strings.Contains(f, "priority=900,") {
+			firstBlanket = i
+		}
+		if firstProvider == -1 && strings.Contains(f, "priority=950,") {
+			firstProvider = i
+		}
+	}
+	if firstProvider == -1 || firstBlanket == -1 || firstProvider > firstBlanket {
+		t.Errorf("provider steer must precede the blanket steer: %v", got)
+	}
+}
+
+func TestBridgeSteerFlowsDiscoverNoIpv4(t *testing.T) {
+	// A discover target has no IPv4: the local-delivery exception for the
+	// bridge's own IPv4 is omitted (there is none), but the link-local exception
+	// and the fabric steer remain.
+	flows := bridgeSteerFlows(7, 99, 0, netip.Addr{}, "02:00:00:00:00:02", "", 0)
+	for _, f := range flows {
+		if strings.Contains(f, "nw_dst=") {
+			t.Errorf("discover steer must not emit an IPv4 exception: %q", f)
+		}
+	}
+	if !slices.Contains(flows, "cookie=0x6d6963726f706f63,priority=1000,ipv6,in_port=7,ipv6_dst=fe80::/10,actions=NORMAL") {
+		t.Errorf("discover steer missing link-local exception: %v", flows)
+	}
+}
+
 func TestBridgeSteerFlowsLocalDeliveryExceptions(t *testing.T) {
 	// The local-delivery exceptions must render the bridge's own IPv4 and the
 	// link-local IPv6 range above the blanket steer, and at a priority that
 	// outranks the steer so the bridge's own IP (and its BGP session) is
 	// delivered locally instead of being diverted into the fabric patch.
-	flows := bridgeSteerFlows(7, 99, netip.MustParseAddr("192.0.2.1"), "02:00:00:00:00:02")
+	flows := bridgeSteerFlows(7, 99, 0, netip.MustParseAddr("192.0.2.1"), "02:00:00:00:00:02", "", 0)
 
 	assertFlowSubstr := func(flows []string, substr string) {
 		t.Helper()
@@ -219,8 +276,8 @@ func TestBridgeMapping(t *testing.T) {
 			"datacentre:br-ex,extnet:br-bgp"},
 		{"no-op when already mapped", "extnet:br-bgp", "br-bgp", "extnet",
 			"extnet:br-bgp"},
-		{"replace changed fabric physnet", "extnet:br-bgp,datacentre:br-ex", "br-bgp", "fabric1",
-			"datacentre:br-ex,fabric1:br-bgp"},
+		{"adds a second physnet for the same bridge", "extnet:br-bgp", "br-bgp", "provnet1",
+			"extnet:br-bgp,provnet1:br-bgp"},
 		{"preserves unrelated entries only", "physnet1:br-provider", "br-bgp", "",
 			"physnet1:br-provider"},
 	}
@@ -228,6 +285,54 @@ func TestBridgeMapping(t *testing.T) {
 		if got := bridgeMapping(c.current, c.bridge, c.physnet); got != c.want {
 			t.Errorf("%s: bridgeMapping(%q, %q, %q) = %q, want %q", c.name, c.current, c.bridge, c.physnet, got, c.want)
 		}
+	}
+}
+
+func TestBridgeUnmapping(t *testing.T) {
+	cases := []struct {
+		name    string
+		current string
+		bridge  string
+		physnet string
+		want    string
+	}{
+		{"remove provider keeps fabric", "extnet:br-bgp,provnet1:br-bgp", "br-bgp", "provnet1",
+			"extnet:br-bgp"},
+		{"remove missing pair is a no-op", "extnet:br-bgp", "br-bgp", "provnet1",
+			"extnet:br-bgp"},
+		{"empty physnet no-op", "extnet:br-bgp,provnet1:br-bgp", "br-bgp", "",
+			"extnet:br-bgp,provnet1:br-bgp"},
+		{"removes to empty", "provnet1:br-bgp", "br-bgp", "provnet1", ""},
+	}
+	for _, c := range cases {
+		if got := bridgeUnmapping(c.current, c.bridge, c.physnet); got != c.want {
+			t.Errorf("%s: bridgeUnmapping(%q, %q, %q) = %q, want %q", c.name, c.current, c.bridge, c.physnet, got, c.want)
+		}
+	}
+}
+
+func TestMappingHas(t *testing.T) {
+	if !mappingHas("extnet:br-bgp,provnet1:br-bgp", "provnet1", "br-bgp") {
+		t.Error("mappingHas(provnet1, br-bgp) = false, want true")
+	}
+	if mappingHas("extnet:br-bgp", "provnet1", "br-bgp") {
+		t.Error("mappingHas(provnet1, br-bgp) = true, want false")
+	}
+}
+
+func TestProviderPhysnetForVlan(t *testing.T) {
+	facts := interconnectFacts{Providers: []interconnectProvider{
+		{Vlan: 0, ProviderPhysnet: "provnet0"},
+		{Vlan: 100, ProviderPhysnet: "provnet100"},
+	}}
+	if got := providerPhysnetForVlan(facts, 100); got != "provnet100" {
+		t.Errorf("providerPhysnetForVlan(100) = %q, want provnet100", got)
+	}
+	if got := providerPhysnetForVlan(facts, 0); got != "provnet0" {
+		t.Errorf("providerPhysnetForVlan(0) = %q, want provnet0", got)
+	}
+	if got := providerPhysnetForVlan(facts, 200); got != "" {
+		t.Errorf("providerPhysnetForVlan(200) = %q, want empty", got)
 	}
 }
 

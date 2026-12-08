@@ -16,14 +16,14 @@ import (
 	ovnCmd "github.com/canonical/microovn/microovn/ovn/cmd"
 )
 
-// The interconnect stitches the provider and interconnect localnets together so
-// provider traffic can reach the per-chassis BGP router. MicroOVN owns one
-// NIC-less OVS bridge (registered under the provider physnet) and the two
-// cookie-scoped localnet-to-localnet forwarding rules across it; the logical
-// localnets (and their patch ports) are created by the topology owner's
-// ovn-controller from that mapping. The bridge-peering steering (on the operator
-// bridge, into the fabric localnet patch) lives alongside this and is driven by
-// the bridge-peering targets passed to reconcileInterconnect.
+// The interconnect stitches provider traffic into the per-chassis BGP router.
+// For bridge-peering it is collapsed onto the operator bridge: each provider
+// network registers the operator bridge under its provider physnet and per-VLAN
+// steering flows divert VLAN-tagged provider traffic from the NIC into the
+// provider localnet patch. For the legacy attach-only path a NIC-less
+// "microovn-ic" bridge still carries the two cookie-scoped localnet-to-localnet
+// forwarding rules; the logical localnets (and their patch ports) are created by
+// the topology owner's ovn-controller from the ovn-bridge-mappings entries.
 const (
 	// interconnectBridgeName is the MicroOVN-owned, NIC-less OVS bridge that
 	// carries the provider<->interconnect forwarding. Its name (not an
@@ -49,6 +49,12 @@ const (
 	// (and link-local IPv6) is delivered locally instead of being diverted to
 	// the fabric localnet patch.
 	steerExceptionPriority = 1000
+
+	// steerProviderPriority is the OpenFlow priority of the per-VLAN provider
+	// steering. It sits above the blanket fabric steer (steerFlowPriority) so
+	// VLAN-tagged provider frames divert to their provider patch, and below the
+	// local-delivery exceptions.
+	steerProviderPriority = 950
 )
 
 // The interconnect resolver's only topology marker. Everything else is followed
@@ -69,22 +75,39 @@ const (
 	localnetPortKey = "ovn-localnet-port"
 )
 
+// providerMappingsJournalPrefix is the Open_vSwitch external-id key prefix
+// (suffixed by the bridge name) that journals the provider physnets microovn
+// registered an operator bridge under (one per provider VLAN). Teardown reads it
+// back to remove exactly those entries, never the operator's fabric entry.
+const providerMappingsJournalPrefix = "microovn-bgp-provider-mappings."
+
 // interconnectFacts is the small, owner-neutral set of facts the interconnect
 // engine needs. The resolver produces it from the provider marker + OVN graph
 // structure, so no owner-specific naming is involved.
 type interconnectFacts struct {
+	// Providers is one entry per provider network (one per provider VLAN). Each
+	// carries the VLAN it belongs to, its provider physnet, its localnet LSP
+	// and its ingress (main) router MAC.
+	Providers []interconnectProvider
+}
+
+// interconnectProvider is a single provider network on the interconnect
+// topology: a provider VLAN with its physnet, its localnet LSP and the ingress
+// (main) router's interconnect-port MAC (the destination MAC the steering
+// rewrites the provider frame's destination to).
+type interconnectProvider struct {
+	// Vlan is the provider VLAN, read from the localnet LSP's tag (0 for an
+	// untagged/flat provider).
+	Vlan int
 	// ProviderPhysnet is the provider localnet's options:network_name, used as
-	// the physnet key in the ovn-bridge-mappings entry for the interconnect
-	// bridge. Both the provider localnet and the interconnect localnet live on
-	// this one physnet, so one entry patches them both onto the IC bridge.
+	// the physnet key in ovn-bridge-mappings.
 	ProviderPhysnet string
 	// ProviderLocalnetLSP is the localnet LSP name the provider patch carries
-	// in its Port's external_ids:ovn-localnet-port. The interconnect patch is
-	// the second patch port that does not match this name.
+	// in its Port's external_ids:ovn-localnet-port.
 	ProviderLocalnetLSP string
 	// IngressMAC is the ingress (main) router's interconnect-port MAC, which the
-	// provider->interconnect forwarding rule rewrites the destination to. Empty
-	// until the router port is resolvable (treated as not-ready for flows).
+	// provider->interconnect steering rewrites the destination to. Empty until
+	// the router port is resolvable (treated as not-ready for flows).
 	IngressMAC string
 }
 
@@ -143,39 +166,82 @@ func (interconnect) Resolve(ctx context.Context, s microTypes.State) (interconne
 		// interconnect.
 		return facts, false, nil
 	}
-	if len(switches) > 1 {
-		return facts, false, fmt.Errorf("multiple provider switches (%v); only one is supported", switches)
-	}
-	providerSwitch := switches[0]
 
-	// The provider localnet LSP is the switch's single type=localnet port. Its
-	// options:network_name is the physnet the interconnect bridge must be mapped
-	// under. It is read by attribute, never derived from the switch name.
-	facts.ProviderLocalnetLSP, err = resolveSwitchLspOfType(ctx, s, providerSwitch, "localnet")
-	if err != nil {
-		return facts, false, fmt.Errorf("resolving provider localnet port on provider switch %q: %w", providerSwitch, err)
+	// A node may run several provider networks (per-VLAN) and, in the general
+	// case, several provider switches. Each provider localnet LSP is one
+	// provider network: its options:network_name is the physnet, its tag is the
+	// provider VLAN, and the main router's interconnect-port MAC carries the
+	// ingress rewrite. All are read by attribute, never derived from names.
+	for _, providerSwitch := range switches {
+		localnets, err := resolveSwitchLspsOfType(ctx, s, providerSwitch, "localnet")
+		if err != nil {
+			return facts, false, fmt.Errorf("resolving provider localnet ports on provider switch %q: %w", providerSwitch, err)
+		}
+		for _, lsp := range localnets {
+			provider, err := resolveInterconnectProvider(ctx, s, lsp)
+			if err != nil {
+				return facts, false, err
+			}
+			facts.Providers = append(facts.Providers, provider)
+		}
 	}
 
-	physnet, err := nbGetIfExists(ctx, s, "Logical_Switch_Port", facts.ProviderLocalnetLSP, "options:network_name")
+	sort.Slice(facts.Providers, func(i, j int) bool { return facts.Providers[i].Vlan < facts.Providers[j].Vlan })
+	return facts, true, nil
+}
+
+// resolveInterconnectProvider resolves one provider localnet LSP into its
+// provider fact: VLAN (tag), physnet (network_name) and ingress MAC.
+func resolveInterconnectProvider(ctx context.Context, s microTypes.State, localnetLSP string) (interconnectProvider, error) {
+	var provider interconnectProvider
+	provider.ProviderLocalnetLSP = localnetLSP
+
+	vlan, err := lspLocalnetVlan(ctx, s, localnetLSP)
 	if err != nil {
-		return facts, false, err
+		return provider, err
 	}
-	facts.ProviderPhysnet = strings.TrimSpace(physnet)
+	provider.Vlan = vlan
+
+	physnet, err := nbGetIfExists(ctx, s, "Logical_Switch_Port", localnetLSP, "options:network_name")
+	if err != nil {
+		return provider, err
+	}
+	provider.ProviderPhysnet = strings.TrimSpace(physnet)
 
 	// The main router's interconnect-port MAC is the destination MAC the
-	// provider->interconnect flow rewrites to. Empty until the LRP exists
-	// (treated as not-ready, never a hard failure).
-	ingressLRP, err := resolveInterconnectLrp(ctx, s, facts.ProviderLocalnetLSP, facts.ProviderPhysnet)
+	// steering rewrites to. Empty until the LRP exists (treated as not-ready,
+	// never a hard failure).
+	ingressLRP, err := resolveInterconnectLrp(ctx, s, localnetLSP, provider.ProviderPhysnet)
 	if err != nil {
-		return facts, false, err
+		return provider, err
 	}
 	mac, err := nbGetIfExists(ctx, s, "Logical_Router_Port", ingressLRP, "mac")
 	if err != nil {
-		return facts, false, err
+		return provider, err
 	}
-	facts.IngressMAC = strings.ToLower(strings.TrimSpace(mac))
+	provider.IngressMAC = strings.ToLower(strings.TrimSpace(mac))
 
-	return facts, true, nil
+	return provider, nil
+}
+
+// lspLocalnetVlan returns the VLAN a localnet LSP belongs to, read from its tag
+// column (OVN renders a single-element or empty set). Zero means an untagged
+// (flat) provider.
+func lspLocalnetVlan(ctx context.Context, s microTypes.State, lsp string) (int, error) {
+	raw, err := nbGetIfExists(ctx, s, "Logical_Switch_Port", lsp, "tag")
+	if err != nil {
+		return 0, err
+	}
+	raw = strings.Trim(strings.TrimSpace(raw), "[]")
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	vlan, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("localnet LSP %s has non-integer tag %q", lsp, raw)
+	}
+	return vlan, nil
 }
 
 // providerSwitchFindCond returns the ovn-nbctl find condition that selects the
@@ -206,10 +272,21 @@ func portsContainsCond(uuid string) string {
 // enumerating every LSP of that type and keeping the one the switch's ports set
 // contains. Exactly one is required.
 func resolveSwitchLspOfType(ctx context.Context, s microTypes.State, sw, typ string) (string, error) {
+	lsps, err := resolveSwitchLspsOfType(ctx, s, sw, typ)
+	if err != nil {
+		return "", err
+	}
+	return singleFindName(strings.Join(lsps, "\n"))
+}
+
+// resolveSwitchLspsOfType finds every LSP of the given type on a switch by
+// enumerating every LSP of that type and keeping those the switch's ports set
+// contains (the switch's localnet LSPs — one per provider VLAN).
+func resolveSwitchLspsOfType(ctx context.Context, s microTypes.State, sw, typ string) ([]string, error) {
 	enumArgs := append([]string{"--bare", "--columns=_uuid,name"}, switchLspOfTypeArgs(typ)...)
 	lspOut, err := ovnCmd.NBCtlCluster(ctx, s, ovnCmd.DefaultDBStateWait, enumArgs...)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	var candidates []string
@@ -223,14 +300,14 @@ func resolveSwitchLspOfType(ctx context.Context, s microTypes.State, sw, typ str
 			portsContainsCond(lspUUID),
 		)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		if len(parseOvnFind(memberOut)) == 1 {
 			candidates = append(candidates, lspName)
 		}
 	}
 
-	return singleFindName(strings.Join(candidates, "\n"))
+	return candidates, nil
 }
 
 // switchForPort resolves the switch whose ports set contains the given LSP uuid.
@@ -259,8 +336,7 @@ func physnetLocalnetArgs(physnet string) []string {
 // physnet's localnet LSPs, drop the provider's own, and the one that remains
 // belongs to the interconnect switch, whose single type=router LSP leads
 // (options:router-port) to the interconnect LRP. Exactly one provider + one
-// interconnect localnet on the physnet is required (a single flat provider
-// network).
+// interconnect localnet on the physnet is required.
 func resolveInterconnectLrp(ctx context.Context, s microTypes.State, providerLocalnetLSP, physnet string) (string, error) {
 	enumArgs := append([]string{"--bare", "--columns=_uuid,name"}, physnetLocalnetArgs(physnet)...)
 	lspOut, err := ovnCmd.NBCtlCluster(ctx, s, ovnCmd.DefaultDBStateWait, enumArgs...)
@@ -329,33 +405,40 @@ func singleFindName(stdout string) (string, error) {
 	return rows[0], nil
 }
 
-// steerBridge is a bridge-peering target whose NIC traffic must be steered from
-// the operator bridge into the fabric localnet patch (the ingress into OVN at the
-// chassis fabric LRP). IPv4 is the bridge's own transit address (numbered /32),
-// used for the local-delivery exceptions that prevent the blanket steer from
-// diverting the bridge's own traffic (including its BGP session). FabricLRPMAC is
-// the anchor LRP's MAC (the chassis fabric LRP) the blanket steer rewrites the
-// FIP frame's destination to, and FabricPhysnet is the physnet br-bgp is
-// registered under (read from ovn-bridge-mappings), which makes ovn-controller
-// patch the fabric localnet port onto the bridge.
+// steerBridge is a per-VLAN bridge-peering target whose NIC traffic must be
+// steered from the operator bridge into OVN. Two steering paths are installed:
+// the blanket fabric steer (FIP ingress, rewritten to the fabric LRP MAC) and a
+// per-VLAN provider steer (VLAN-tagged provider traffic, stripped + rewritten
+// to the provider ingress MAC). IPv4 is the bridge's own transit address
+// (numbered /32; zero for discover), used for the local-delivery exceptions
+// that prevent the blanket steer from diverting the bridge's own traffic
+// (including its BGP session). FabricLRPMAC is the anchor LRP's MAC, and
+// FabricPhysnet the physnet the fabric localnet is on (read from
+// ovn-bridge-mappings); ProviderPhysnet is the per-VLAN provider physnet the
+// provider localnet patch is on.
 type steerBridge struct {
-	Name          string
-	IPv4          netip.Addr
-	FabricLRPMAC  string
-	FabricPhysnet string
+	Name            string
+	Vlan            int
+	IPv4            netip.Addr
+	FabricLRPMAC    string
+	FabricPhysnet   string
+	ProviderPhysnet string
 }
 
-// reconcileInterconnect brings the interconnect bridge, its ovn-bridge-mappings
-// entries and its forwarding rules in line with the resolved owner topology. The
-// operator bridges are the active bridge-peering targets whose NIC traffic is
-// steered into the fabric localnet patch. It tears the bridge down when the
-// topology is absent.
+// reconcileInterconnect brings the interconnect datapath in line with the
+// resolved owner topology. With bridge-peering active (bridges non-empty) the
+// provider networks are collapsed onto the operator bridge: no NIC-less
+// interconnect bridge is created, each provider VLAN registers the operator
+// bridge under its provider physnet, and per-VLAN steering flows are installed.
+// With only attach active (bridges empty) the legacy NIC-less interconnect
+// bridge is preserved unchanged (the attach path is out of scope). It tears
+// down when the topology is absent.
 func reconcileInterconnect(ctx context.Context, s microTypes.State, bridges []steerBridge) error {
 	facts, present, err := resolveInterconnect(ctx, s)
 	if err != nil {
 		return err
 	}
-	if !present || facts.ProviderPhysnet == "" {
+	if !present || len(facts.Providers) == 0 {
 		return teardownInterconnect(ctx, s)
 	}
 
@@ -370,13 +453,36 @@ func reconcileInterconnect(ctx context.Context, s microTypes.State, bridges []st
 			return err
 		}
 		bridges[i].FabricPhysnet = physnet
+		bridges[i].ProviderPhysnet = providerPhysnetForVlan(facts, bridges[i].Vlan)
 	}
 
-	if err := ensureInterconnect(ctx, s, facts.ProviderPhysnet, bridges); err != nil {
+	if len(bridges) == 0 {
+		// Attach-only: legacy NIC-less interconnect bridge (unchanged).
+		if err := ensureInterconnect(ctx, s, facts.Providers[0].ProviderPhysnet, nil); err != nil {
+			return err
+		}
+		return reconcileInterconnectFlows(ctx, s, facts.Providers[0])
+	}
+
+	if err := setCollapsedBridgeMappings(ctx, s, bridges); err != nil {
 		return err
 	}
+	return reconcileCollapsedFlows(ctx, s, facts, bridges)
+}
 
-	return reconcileInterconnectFlows(ctx, s, facts, bridges)
+// providerPhysnetForVlan returns the provider physnet for a bridge-peering VLAN
+// (matched by the provider localnet LSP's tag), falling back to the first
+// provider for the back-compat un-suffixed form.
+func providerPhysnetForVlan(facts interconnectFacts, vlan int) string {
+	for _, p := range facts.Providers {
+		if p.Vlan == vlan {
+			return p.ProviderPhysnet
+		}
+	}
+	if vlan == 0 && len(facts.Providers) > 0 {
+		return facts.Providers[0].ProviderPhysnet
+	}
+	return ""
 }
 
 // ensureInterconnect creates the NIC-less interconnect bridge and registers it in
@@ -474,6 +580,117 @@ func setBridgeMappings(ctx context.Context, s microTypes.State, providerPhysnet 
 	return err
 }
 
+// setCollapsedBridgeMappings reconciles ovn-bridge-mappings for the collapsed
+// (bridge-peering) path: each operator bridge registers under its fabric physnet
+// AND, when resolved, under its per-VLAN provider physnet — both additively, so
+// one bridge may appear under several physnets at once. Stale provider entries
+// (a provider VLAN that was removed) are dropped using the provider-mappings
+// journal; the operator's fabric entry and every unrelated entry are preserved.
+func setCollapsedBridgeMappings(ctx context.Context, s microTypes.State, bridges []steerBridge) error {
+	current, err := VsctlGetIfExists(ctx, s, "Open_vSwitch", ".", "external_ids", "ovn-bridge-mappings")
+	if err != nil {
+		return err
+	}
+
+	updated := current
+	for _, bridge := range bridges {
+		prev := readProviderMappings(ctx, s, bridge.Name)
+		prevSet := map[string]bool{}
+		for _, p := range prev {
+			prevSet[p] = true
+		}
+		// Drop any previously-journaled provider entry no longer targeted.
+		for p := range prevSet {
+			if p != bridge.ProviderPhysnet {
+				updated = bridgeUnmapping(updated, bridge.Name, p)
+			}
+		}
+		updated = bridgeMapping(updated, bridge.Name, bridge.FabricPhysnet)
+		updated = bridgeMapping(updated, bridge.Name, bridge.ProviderPhysnet)
+		writeProviderMappings(ctx, s, bridge.Name, bridge.ProviderPhysnet)
+	}
+
+	if updated == current {
+		return nil
+	}
+	if updated == "" {
+		_, err = ovnCmd.VSCtl(ctx, s, "remove", "Open_vSwitch", ".", "external_ids", "ovn-bridge-mappings")
+	} else {
+		_, err = ovnCmd.VSCtl(ctx, s, "set", "Open_vSwitch", ".", "external_ids:ovn-bridge-mappings="+updated)
+	}
+	return err
+}
+
+// readProviderMappings reads the journaled provider physnets for a bridge.
+func readProviderMappings(ctx context.Context, s microTypes.State, bridge string) []string {
+	raw, err := VsctlGetIfExists(ctx, s, "Open_vSwitch", ".", "external-ids", providerMappingsJournalPrefix+bridge)
+	if err != nil {
+		logger.Warnf("Failed to read journaled provider mappings for bridge %s: %v", bridge, err)
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// writeProviderMappings journals the provider physnet(s) microovn registered a
+// bridge under, replacing any previous journal entry.
+func writeProviderMappings(ctx context.Context, s microTypes.State, bridge, physnet string) {
+	if physnet == "" {
+		if _, err := ovnCmd.VSCtl(ctx, s, "remove", "Open_vSwitch", ".", "external_ids", providerMappingsJournalPrefix+bridge); err != nil {
+			logger.Warnf("Failed to clear journaled provider mappings for bridge %s: %v", bridge, err)
+		}
+		return
+	}
+	if _, err := ovnCmd.VSCtl(ctx, s, "set", "Open_vSwitch", ".", "external_ids:"+providerMappingsJournalPrefix+bridge+"="+physnet); err != nil {
+		logger.Warnf("Failed to journal provider mappings for bridge %s: %v", bridge, err)
+	}
+}
+
+// removeCollapsedBridgeMappings removes the provider-physnet entries microovn
+// registered (journaled per bridge) from ovn-bridge-mappings, leaving every
+// fabric and unrelated entry intact. It must not rely on the owned-bridge
+// journal: detach removes a bridge from that journal before teardown runs, but
+// the provider-mappings journal is only cleared here, so it enumerates bridges
+// and reads their journal directly.
+func removeCollapsedBridgeMappings(ctx context.Context, s microTypes.State) error {
+	current, err := VsctlGetIfExists(ctx, s, "Open_vSwitch", ".", "external_ids", "ovn-bridge-mappings")
+	if err != nil {
+		return err
+	}
+
+	out, err := ovnCmd.VSCtl(ctx, s, "--bare", "--columns", "name", "find", "bridge")
+	if err != nil {
+		return err
+	}
+
+	updated := current
+	for _, bridge := range parseOvnFind(out) {
+		physnets := readProviderMappings(ctx, s, bridge)
+		if len(physnets) == 0 {
+			continue
+		}
+		for _, p := range physnets {
+			updated = bridgeUnmapping(updated, bridge, p)
+		}
+		writeProviderMappings(ctx, s, bridge, "")
+	}
+
+	if updated == current {
+		return nil
+	}
+	if updated == "" {
+		_, err = ovnCmd.VSCtl(ctx, s, "remove", "Open_vSwitch", ".", "external_ids", "ovn-bridge-mappings")
+	} else {
+		_, err = ovnCmd.VSCtl(ctx, s, "set", "Open_vSwitch", ".", "external_ids:ovn-bridge-mappings="+updated)
+	}
+	return err
+}
+
 // interconnectMapping computes the desired ovn-bridge-mappings value for the
 // interconnect bridge entry: it drops any existing entry that maps to the
 // interconnect bridge (handling a provider-physnet change) and, when physnet is
@@ -504,40 +721,67 @@ func interconnectMapping(current, physnet string) string {
 	return strings.Join(entries, ",")
 }
 
-// bridgeMapping ensures the mapping carries "physnet:bridge" — the fabric entry
-// for a bridge-peering bridge — replacing any existing entry for the same bridge
-// so a changed fabric physnet converges. Every unrelated entry is preserved, and
-// an empty physnet leaves the mapping untouched (the operator owns the fabric
-// bridge mapping; MicroOVN only ever registers it, never removes it).
+// bridgeMapping ensures the mapping carries "physnet:bridge" without disturbing
+// any other entry, including a different physnet the same bridge is already
+// registered under (a bridge may register under its fabric physnet and one
+// provider physnet per VLAN simultaneously). An empty physnet leaves the
+// mapping untouched.
 func bridgeMapping(current, bridge, physnet string) string {
-	if physnet == "" {
+	if physnet == "" || mappingHas(current, physnet, bridge) {
 		return current
 	}
-	var entries []string
-	for _, entry := range strings.Split(current, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		_, b, ok := strings.Cut(entry, ":")
-		if ok && b == bridge {
-			continue
-		}
-		entries = append(entries, entry)
-	}
+	entries := splitMapping(current)
 	entries = append(entries, physnet+":"+bridge)
 	sort.Strings(entries)
 	return strings.Join(entries, ",")
 }
 
+// bridgeUnmapping removes exactly one "physnet:bridge" entry from a
+// physnet:bridge mapping, preserving every other entry (including other
+// physnets the same bridge is registered under).
+func bridgeUnmapping(current, bridge, physnet string) string {
+	if physnet == "" {
+		return current
+	}
+	entries := splitMapping(current)
+	out := entries[:0]
+	for _, entry := range entries {
+		p, b, ok := strings.Cut(entry, ":")
+		if ok && p == physnet && b == bridge {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return strings.Join(out, ",")
+}
+
+// splitMapping returns the non-empty, trimmed entries of a physnet:bridge
+// mapping string.
+func splitMapping(current string) []string {
+	var entries []string
+	for _, entry := range strings.Split(current, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry != "" {
+			entries = append(entries, entry)
+		}
+	}
+	return entries
+}
+
+// mappingHas reports whether a mapping string carries exactly "physnet:bridge".
+func mappingHas(current, physnet, bridge string) bool {
+	for _, entry := range splitMapping(current) {
+		if entry == physnet+":"+bridge {
+			return true
+		}
+	}
+	return false
+}
+
 // mappingPhysnet returns the physnet the given bridge is registered under in a
 // physnet:bridge mapping string, if any.
 func mappingPhysnet(current, bridge string) (string, bool) {
-	for _, entry := range strings.Split(current, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
+	for _, entry := range splitMapping(current) {
 		physnet, b, ok := strings.Cut(entry, ":")
 		if !ok {
 			continue
@@ -549,19 +793,17 @@ func mappingPhysnet(current, bridge string) (string, bool) {
 	return "", false
 }
 
-// reconcileInterconnectFlows installs (or refreshes) the forwarding rules once
-// the patches and the MACs are ready; otherwise it waits for the next tick. It
-// never hard-fails a half-formed topology. The two localnet-to-localnet flows are
-// always installed on the interconnect bridge; each active bridge-peering bridge
-// additionally gets its fabric-localnet-patch steering flows.
-func reconcileInterconnectFlows(ctx context.Context, s microTypes.State, facts interconnectFacts, bridges []steerBridge) error {
-	mac, ok := normalizeMAC(facts.IngressMAC)
+// reconcileInterconnectFlows installs the legacy (attach-only) NIC-less
+// interconnect bridge's two localnet-to-localnet forwarding rules once the
+// patches and the ingress MAC are ready; otherwise it waits for the next tick.
+func reconcileInterconnectFlows(ctx context.Context, s microTypes.State, provider interconnectProvider) error {
+	mac, ok := normalizeMAC(provider.IngressMAC)
 	if !ok {
-		logger.Debugf("Interconnect ingress MAC %q is not resolvable yet; waiting", facts.IngressMAC)
+		logger.Debugf("Interconnect ingress MAC %q is not resolvable yet; waiting", provider.IngressMAC)
 		return nil
 	}
 
-	provider, interconnect, ready, err := interconnectPatchOfports(ctx, s, facts.ProviderLocalnetLSP)
+	prov, ic, ready, err := interconnectPatchOfports(ctx, s, provider.ProviderLocalnetLSP)
 	if err != nil {
 		return err
 	}
@@ -570,10 +812,14 @@ func reconcileInterconnectFlows(ctx context.Context, s microTypes.State, facts i
 		return nil
 	}
 
-	if err := applyInterconnectFlows(ctx, interconnectFlows(provider, interconnect, mac)); err != nil {
-		return err
-	}
+	return applyInterconnectFlows(ctx, interconnectFlows(prov, ic, mac))
+}
 
+// reconcileCollapsedFlows installs the collapsed (bridge-peering) steering flows
+// on each operator bridge: the local-delivery exceptions, the blanket fabric
+// steer and, for each per-VLAN provider target, the VLAN-tagged provider steer.
+// A half-formed topology waits for the next tick rather than hard-failing.
+func reconcileCollapsedFlows(ctx context.Context, s microTypes.State, facts interconnectFacts, bridges []steerBridge) error {
 	for _, bridge := range bridges {
 		fabricMAC, ok := normalizeMAC(bridge.FabricLRPMAC)
 		if !ok {
@@ -590,16 +836,30 @@ func reconcileInterconnectFlows(ctx context.Context, s microTypes.State, facts i
 			continue
 		}
 
-		fabricPatch, ok, err := bridgePatchOfport(ctx, s, bridge.Name)
+		patches, err := bridgePatchOfports(ctx, s, bridge.Name)
 		if err != nil {
 			return err
 		}
+		fabricPatch, ok := patches[bridge.FabricPhysnet]
 		if !ok {
-			logger.Debugf("Operator bridge %s fabric localnet patch ofport is not ready yet; waiting", bridge.Name)
+			logger.Debugf("Operator bridge %s fabric localnet patch (%s) ofport is not ready yet; waiting", bridge.Name, bridge.FabricPhysnet)
 			continue
 		}
 
-		if err := applyBridgeSteerFlows(ctx, bridge.Name, bridgeSteerFlows(nic, fabricPatch, bridge.IPv4, fabricMAC)); err != nil {
+		providerPatch := 0
+		providerMAC := ""
+		if p, ok := interconnectProviderForVlan(facts, bridge.Vlan); ok && bridge.Vlan != 0 {
+			if m, ok := normalizeMAC(p.IngressMAC); !ok {
+				logger.Debugf("Bridge %s provider ingress MAC %q is not resolvable yet; waiting", bridge.Name, p.IngressMAC)
+				continue
+			} else {
+				providerMAC = m
+			}
+			providerPatch = patches[bridge.ProviderPhysnet]
+		}
+
+		flows := bridgeSteerFlows(nic, fabricPatch, providerPatch, bridge.IPv4, fabricMAC, providerMAC, bridge.Vlan)
+		if err := applyBridgeSteerFlows(ctx, bridge.Name, flows); err != nil {
 			return err
 		}
 	}
@@ -607,42 +867,67 @@ func reconcileInterconnectFlows(ctx context.Context, s microTypes.State, facts i
 	return nil
 }
 
-// bridgePatchOfport resolves the single type=patch port on the operator bridge —
-// the fabric localnet patch ovn-controller creates from the fabric physnet
-// mapping. It reports not-ready when the patch is absent or its ofport is not
-// yet assigned, and errors if more than one patch port exists (steering a bridge
-// with several fabric patches is not supported).
-func bridgePatchOfport(ctx context.Context, s microTypes.State, bridge string) (int, bool, error) {
+// interconnectProviderForVlan returns the interconnect provider whose VLAN
+// matches a bridge-peering target's VLAN, falling back to the first provider for
+// the un-suffixed (back-compat) form.
+func interconnectProviderForVlan(facts interconnectFacts, vlan int) (interconnectProvider, bool) {
+	for _, p := range facts.Providers {
+		if p.Vlan == vlan {
+			return p, true
+		}
+	}
+	if vlan == 0 && len(facts.Providers) > 0 {
+		return facts.Providers[0], true
+	}
+	return interconnectProvider{}, false
+}
+
+// bridgePatchOfports resolves the type=patch ports on an operator bridge and maps
+// each to the physnet its localnet patch belongs to (via the Patch Port's
+// external_ids:ovn-localnet-port -> localnet LSP options:network_name). Patches
+// without a positive ofport or a resolvable physnet are omitted, so a caller can
+// tell "not ready yet" from an actual physnet match.
+func bridgePatchOfports(ctx context.Context, s microTypes.State, bridge string) (map[string]int, error) {
 	out, err := ovnCmd.VSCtl(ctx, s, "list-ports", bridge)
 	if err != nil {
-		return 0, false, err
+		return nil, err
 	}
 
-	var patch int
+	patches := map[string]int{}
 	for _, port := range strings.Fields(out) {
 		ifaceType, err := VsctlGetIfExists(ctx, s, "Interface", port, "type", "")
 		if err != nil {
-			return 0, false, err
+			return nil, err
 		}
 		if strings.TrimSpace(ifaceType) != "patch" {
 			continue
 		}
+
 		ofport, ok, err := interfaceOfport(ctx, s, port)
 		if err != nil {
-			return 0, false, err
+			return nil, err
 		}
 		if !ok {
 			continue
 		}
-		if patch != 0 {
-			return 0, false, fmt.Errorf("operator bridge %s has multiple patch ports (%s); steering a single fabric localnet patch is not supported", bridge, port)
+
+		lsp, err := VsctlGetIfExists(ctx, s, "Port", port, "external_ids", localnetPortKey)
+		if err != nil {
+			return nil, err
 		}
-		patch = ofport
+		if strings.TrimSpace(lsp) == "" {
+			continue
+		}
+		physnet, err := nbGetIfExists(ctx, s, "Logical_Switch_Port", lsp, "options:network_name")
+		if err != nil {
+			return nil, err
+		}
+		if physnet = strings.TrimSpace(physnet); physnet == "" {
+			continue
+		}
+		patches[physnet] = ofport
 	}
-	if patch == 0 {
-		return 0, false, nil
-	}
-	return patch, true, nil
+	return patches, nil
 }
 
 // interconnectPatchOfports resolves the provider and interconnect localnet patch
@@ -711,23 +996,39 @@ func interconnectFlows(providerOfport, interconnectOfport int, ingressMAC string
 }
 
 // bridgeSteerFlows renders the operator bridge's cookie-scoped steering rules:
-// local-delivery exceptions above the blanket steer, then the blanket steer
-// itself, then the return path. The exceptions divert traffic addressed to the
-// bridge's own IPv4 (its BGP transit address) and link-local IPv6 to the normal
-// L2 pipeline rather than into the fabric localnet patch, so the bridge's own IP
-// stack (and BGP session) keeps working. The blanket steer then diverts all other
-// IPv4/IPv6 NIC traffic into the fabric localnet patch, rewriting the frame's
+// local-delivery exceptions above the blanket steer, a per-VLAN provider steer
+// (when vlan != 0), then the blanket fabric steer and its return path. The
+// exceptions divert traffic addressed to the bridge's own IPv4 (its BGP transit
+// address) and link-local IPv6 to the normal L2 pipeline rather than into a
+// patch, so the bridge's own IP stack (and BGP session) keeps working. The
+// per-VLAN provider steer diverts VLAN-tagged provider traffic from the NIC into
+// the provider patch, stripping the tag and rewriting the destination to the
+// provider ingress MAC (the OVN localnet LSP's tag adds the tag back on egress,
+// so the return path is a plain output). The blanket fabric steer then diverts
+// all other IPv4/IPv6 NIC traffic into the fabric patch, rewriting the frame's
 // destination to the chassis fabric LRP's MAC (the FIP frame arrives with the
-// bridge MAC, which OVN will not route otherwise), and everything that comes back
-// from the fabric patch is returned to the NIC.
-func bridgeSteerFlows(nicOfport, fabricPatchOfport int, bridgeIPv4 netip.Addr, fabricLRPMAC string) []string {
-	flows := []string{
-		fmt.Sprintf("cookie=%s,priority=%d,ip,in_port=%d,nw_dst=%s/32,actions=NORMAL", interconnectFlowCookie, steerExceptionPriority, nicOfport, bridgeIPv4),
-		fmt.Sprintf("cookie=%s,priority=%d,ipv6,in_port=%d,ipv6_dst=fe80::/10,actions=NORMAL", interconnectFlowCookie, steerExceptionPriority, nicOfport),
+// bridge MAC, which OVN will not route otherwise), and everything that comes
+// back from a patch is returned to the NIC.
+func bridgeSteerFlows(nicOfport, fabricPatchOfport, providerPatchOfport int, bridgeIPv4 netip.Addr, fabricLRPMAC, providerLRPMAC string, vlan int) []string {
+	flows := make([]string, 0, 7)
+	if bridgeIPv4.IsValid() {
+		flows = append(flows, fmt.Sprintf("cookie=%s,priority=%d,ip,in_port=%d,nw_dst=%s/32,actions=NORMAL", interconnectFlowCookie, steerExceptionPriority, nicOfport, bridgeIPv4))
+	}
+	flows = append(flows, fmt.Sprintf("cookie=%s,priority=%d,ipv6,in_port=%d,ipv6_dst=fe80::/10,actions=NORMAL", interconnectFlowCookie, steerExceptionPriority, nicOfport))
+
+	if vlan != 0 && providerPatchOfport != 0 {
+		flows = append(flows,
+			fmt.Sprintf("cookie=%s,priority=%d,ip,dl_vlan=%d,in_port=%d,actions=strip_vlan,mod_dl_dst:%s,output:%d", interconnectFlowCookie, steerProviderPriority, vlan, nicOfport, providerLRPMAC, providerPatchOfport),
+			fmt.Sprintf("cookie=%s,priority=%d,ipv6,dl_vlan=%d,in_port=%d,actions=strip_vlan,mod_dl_dst:%s,output:%d", interconnectFlowCookie, steerProviderPriority, vlan, nicOfport, providerLRPMAC, providerPatchOfport),
+			fmt.Sprintf("cookie=%s,priority=%d,in_port=%d,actions=output:%d", interconnectFlowCookie, steerProviderPriority, providerPatchOfport, nicOfport),
+		)
+	}
+
+	flows = append(flows,
 		fmt.Sprintf("cookie=%s,priority=%d,ip,in_port=%d,actions=mod_dl_dst:%s,output:%d", interconnectFlowCookie, steerFlowPriority, nicOfport, fabricLRPMAC, fabricPatchOfport),
 		fmt.Sprintf("cookie=%s,priority=%d,ipv6,in_port=%d,actions=mod_dl_dst:%s,output:%d", interconnectFlowCookie, steerFlowPriority, nicOfport, fabricLRPMAC, fabricPatchOfport),
 		fmt.Sprintf("cookie=%s,priority=%d,in_port=%d,actions=output:%d", interconnectFlowCookie, steerFlowPriority, fabricPatchOfport, nicOfport),
-	}
+	)
 	return flows
 }
 
@@ -767,10 +1068,11 @@ func clearBridgeSteerFlows(ctx context.Context, bridge string) {
 	}
 }
 
-// teardownInterconnect removes the interconnect bridge (and its flows) and its
-// ovn-bridge-mappings entries, and clears the steering flows it installed on the
-// operator bridges. The fabric physnet -> br-bgp mapping stays (the operator owns
-// it). Idempotent: safe to run when nothing was created.
+// teardownInterconnect tears the interconnect datapath down: it clears the
+// steering flows on the operator bridges, removes the per-VLAN provider
+// ovn-bridge-mappings entries microovn registered (leaving the operator's fabric
+// entry intact), and removes the legacy NIC-less interconnect bridge if the
+// attach path created it. Idempotent: safe to run when nothing was created.
 func teardownInterconnect(ctx context.Context, s microTypes.State) error {
 	if owned, err := ownedBridgeTargets(ctx, s); err == nil {
 		for _, bridge := range owned {
@@ -778,6 +1080,10 @@ func teardownInterconnect(ctx context.Context, s microTypes.State) error {
 		}
 	} else {
 		logger.Warnf("Failed to read owned bridges for steering teardown: %v", err)
+	}
+
+	if err := removeCollapsedBridgeMappings(ctx, s); err != nil {
+		logger.Warnf("Failed to remove collapsed provider mappings: %v", err)
 	}
 
 	if _, err := ovnCmd.VSCtl(ctx, s, "--if-exists", "del-br", interconnectBridgeName); err != nil {
