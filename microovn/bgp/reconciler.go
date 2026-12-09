@@ -264,6 +264,16 @@ func ReconcileAttach(ctx context.Context, s microTypes.State) error {
 			Underlay:       underlay,
 		}
 	}
+	// A multi-provider attach must keep each provider on distinct learn and
+	// advertise tables (BIRD allows one kernel syncer per table); refuse rather
+	// than render a config BIRD will wedge on.
+	if cfg != nil && attachMultiProvider(*cfg) {
+		if err := validateMultiProviderTargets(*cfg); err != nil {
+			logger.Errorf("multi-provider attach configuration invalid: %v", err)
+			return nil
+		}
+	}
+
 	var bcfg *bridgeConfig
 	if len(bridgeTargets) > 0 {
 		bcfg = &bridgeConfig{

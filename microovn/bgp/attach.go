@@ -1749,6 +1749,31 @@ func attachMultiProvider(cfg attachConfig) bool {
 	return false
 }
 
+// validateMultiProviderTargets ensures a multi-provider attach pins distinct
+// learn AND advertise tables per provider. Each provider's BIRD sessions live
+// in their own routing table, and BIRD allows only one kernel syncer per kernel
+// table, so two providers sharing a learn table (two egress protos on one table)
+// or an advertise table (two advertisements protos on one table) would produce
+// an invalid BIRD config.
+func validateMultiProviderTargets(cfg attachConfig) error {
+	learn := map[uint32]string{}
+	adv := map[uint32]string{}
+	for _, t := range cfg.Targets {
+		l := effectiveLearnTable(cfg, t)
+		if prev, ok := learn[l]; ok && prev != t.RouterPort {
+			return fmt.Errorf("%s and %s both resolve to learn table %d; multi-provider attach needs a distinct learn table per provider", prev, t.RouterPort, l)
+		}
+		learn[l] = t.RouterPort
+
+		a := effectiveAdvertiseTable(cfg, t)
+		if prev, ok := adv[a]; ok && prev != t.RouterPort {
+			return fmt.Errorf("%s and %s both resolve to advertise table %d; multi-provider attach needs a distinct advertise table per provider", prev, t.RouterPort, a)
+		}
+		adv[a] = t.RouterPort
+	}
+	return nil
+}
+
 // resolvedAttach is a single attach target with its effective per-provider
 // render values (learn table, advertise table, ASN and import/pipe filters).
 type resolvedAttach struct {

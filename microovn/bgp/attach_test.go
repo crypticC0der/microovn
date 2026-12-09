@@ -378,6 +378,48 @@ func TestAttachMultiProviderSharedTableStaysSingle(t *testing.T) {
 	}
 }
 
+func TestValidateMultiProviderTargets(t *testing.T) {
+	base := attachConfig{
+		RouterID:       "192.0.2.1",
+		LocalASN:       65101,
+		AdvertiseTable: 42,
+		LearnTable:     10,
+	}
+
+	distinct := base
+	distinct.Targets = []attachTarget{
+		{RouterPort: "a", LearnTable: 100, AdvertiseTable: 142, Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}},
+		{RouterPort: "b", LearnTable: 200, AdvertiseTable: 242, Peers: []types.Peer{{Address: "fe80::1", ASN: 65003}}},
+	}
+	if err := validateMultiProviderTargets(distinct); err != nil {
+		t.Errorf("distinct tables must validate: %v", err)
+	}
+
+	single := base
+	single.Targets = []attachTarget{{RouterPort: "a", LearnTable: 100, AdvertiseTable: 142, Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}}}
+	if err := validateMultiProviderTargets(single); err != nil {
+		t.Errorf("a single non-default target must validate: %v", err)
+	}
+
+	sharedLearn := base
+	sharedLearn.Targets = []attachTarget{
+		{RouterPort: "a", LearnTable: 100, AdvertiseTable: 142, Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}},
+		{RouterPort: "b", LearnTable: 100, AdvertiseTable: 242, Peers: []types.Peer{{Address: "fe80::1", ASN: 65003}}},
+	}
+	if err := validateMultiProviderTargets(sharedLearn); err == nil {
+		t.Error("a shared learn table must be rejected")
+	}
+
+	sharedAdv := base
+	sharedAdv.Targets = []attachTarget{
+		{RouterPort: "a", LearnTable: 100, AdvertiseTable: 42, Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}},
+		{RouterPort: "b", LearnTable: 200, AdvertiseTable: 42, Peers: []types.Peer{{Address: "fe80::1", ASN: 65003}}},
+	}
+	if err := validateMultiProviderTargets(sharedAdv); err == nil {
+		t.Error("a shared advertise table must be rejected")
+	}
+}
+
 func TestParseLrpNetworks(t *testing.T) {
 	cases := []struct {
 		in   string
