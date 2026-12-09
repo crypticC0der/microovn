@@ -339,6 +339,10 @@ bgp_attach_register_test_functions() {
     bats_test_function \
         --description "Multiple provider VLANs on one bridge (numbered + discover)" \
         -- attach_bridge_peering_per_vlan
+
+    bats_test_function \
+        --description "Attach BIRD to two provider ports on distinct routers (multi-provider)" \
+        -- attach_external_router_multiprovider
 }
 
 # attach_external_router
@@ -1587,6 +1591,147 @@ EOF
 
     # Tear down the emulated ToR so no netns/veth survives into the next fixture.
     lxc_exec "$chassis" "kill \$(cat /tmp/tor-bird.shellpid) 2>/dev/null; ip netns del $tor_ns 2>/dev/null; microovn.ovs-vsctl --if-exists del-port $bridge $tor_trunk 2>/dev/null; ip link del $tor_trunk 2>/dev/null; true" || true
+}
+
+# attach_external_router_multiprovider
+#
+# Same shape as attach_external_router, but two providers: each its own OVN
+# logical router (pinned to the chassis) carrying a distinct owner-set
+# dynamic-routing-vrf-id (100 / 200) and its own per-LRP advertise-table
+# (142 / 242), attached over two separate provider links (eth1 / eth2) to the
+# same FRR ToR (one AS, two unnumbered eBGP sessions). Verifies the
+# multi-provider attach path end-to-end: microovn provisions per-router VRFs,
+# renders one BIRD config with per-provider routing tables (attach_N) and
+# per-provider vrfs (ovnvrf100/ovnvrf200), forms two Established sessions and
+# learns the default into each provider's own VRF table (no cross-leak).
+attach_external_router_multiprovider() {
+    local chassis="$TEST_CONTAINER"
+    local tor_asn=4200000100
+    local host_asn=4210000001
+    local router_id=192.0.2.1
+
+    local physnet_a=extnet-a
+    local bridge_a=br-prov-a
+    local lr_a=lr-a
+    local ls_a=ls-a
+    local lrp_a=lrp-a
+    local learn_a=100
+    local advert_a=142
+
+    local physnet_b=extnet-b
+    local bridge_b=br-prov-b
+    local lr_b=lr-b
+    local ls_b=ls-b
+    local lrp_b=lrp-b
+    local learn_b=200
+    local advert_b=242
+
+    # Start the FRR ToR on both provider links (one AS, two unnumbered sessions).
+    echo "# Starting BGP on $BGP_PEER ($BGP_CONTAINER_INT_IFACE + $BGP_FABRIC_INT_IFACE)" >&3
+    lxc_exec "$BGP_PEER" "ip link set $BGP_CONTAINER_INT_IFACE up"
+    lxc_exec "$BGP_PEER" "ip link set $BGP_FABRIC_INT_IFACE up"
+    wait_until "attach_peer_link_local_is_set $BGP_PEER $BGP_CONTAINER_INT_IFACE" false 30
+    wait_until "attach_peer_link_local_is_set $BGP_PEER $BGP_FABRIC_INT_IFACE" false 30
+    frr_start_bgp_unnumbered "$BGP_PEER" "$tor_asn" "$BGP_CONTAINER_INT_IFACE" "$BGP_FABRIC_INT_IFACE"
+
+    local peer_ll_a peer_ll_b
+    peer_ll_a=$(attach_peer_link_local "$BGP_PEER" "$BGP_CONTAINER_INT_IFACE")
+    peer_ll_b=$(attach_peer_link_local "$BGP_PEER" "$BGP_FABRIC_INT_IFACE")
+    echo "# ($BGP_PEER) link-locals: $peer_ll_a (eth1), $peer_ll_b (eth2)" >&3
+
+    echo "# ($chassis) Creating the two provider bridges and their bridge mappings" >&3
+    lxc_exec "$chassis" "microovn.ovs-vsctl add-br $bridge_a"
+    lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge_a $OVN_CONTAINER_INT_IFACE"
+    lxc_exec "$chassis" "microovn.ovs-vsctl add-br $bridge_b"
+    lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge_b $OVN_FABRIC_INT_IFACE"
+    lxc_exec "$chassis" "microovn.ovs-vsctl set Open_vSwitch . external-ids:ovn-bridge-mappings=$physnet_a:$bridge_a,$physnet_b:$bridge_b"
+
+    echo "# ($chassis) Creating provider A topology (vrf-id $learn_a)" >&3
+    lxc_exec "$chassis" \
+        "microovn.ovn-nbctl \
+            lr-add $lr_a \
+            -- set Logical_Router $lr_a options:chassis=$chassis options:dynamic-routing-vrf-id=$learn_a \
+            -- lrp-add $lr_a $lrp_a 02:00:00:00:00:02 \
+            -- ls-add $ls_a \
+            -- lsp-add $ls_a lsp-$lr_a \
+            -- lsp-set-type lsp-$lr_a router \
+            -- lsp-set-options lsp-$lr_a router-port=$lrp_a \
+            -- lsp-set-addresses lsp-$lr_a router \
+            -- lsp-add $ls_a lsp-$ls_a-localnet \
+            -- lsp-set-type lsp-$ls_a-localnet localnet \
+            -- lsp-set-options lsp-$ls_a-localnet network_name=$physnet_a \
+            -- lsp-set-addresses lsp-$ls_a-localnet unknown"
+
+    echo "# ($chassis) Creating provider B topology (vrf-id $learn_b)" >&3
+    lxc_exec "$chassis" \
+        "microovn.ovn-nbctl \
+            lr-add $lr_b \
+            -- set Logical_Router $lr_b options:chassis=$chassis options:dynamic-routing-vrf-id=$learn_b \
+            -- lrp-add $lr_b $lrp_b 02:00:00:00:00:03 \
+            -- ls-add $ls_b \
+            -- lsp-add $ls_b lsp-$lr_b \
+            -- lsp-set-type lsp-$lr_b router \
+            -- lsp-set-options lsp-$lr_b router-port=$lrp_b \
+            -- lsp-set-addresses lsp-$lr_b router \
+            -- lsp-add $ls_b lsp-$ls_b-localnet \
+            -- lsp-set-type lsp-$ls_b-localnet localnet \
+            -- lsp-set-options lsp-$ls_b-localnet network_name=$physnet_b \
+            -- lsp-set-addresses lsp-$ls_b-localnet unknown"
+
+    echo "# ($chassis) Stamping attach markers with per-provider advertise tables" >&3
+    lxc_exec "$chassis" "microovn.ovs-vsctl set Open_vSwitch . external-ids:microovn-bgp-asn=$host_asn"
+    lxc_exec "$chassis" "microovn.ovs-vsctl set Open_vSwitch . external-ids:microovn-bgp-router-id=$router_id"
+    lxc_exec "$chassis" "microovn.ovn-nbctl set Logical_Router_Port $lrp_a external_ids:microovn-bgp-attach=true external_ids:microovn-bgp-peers=$tor_asn@$peer_ll_a external_ids:microovn-bgp-advertise-table=$advert_a"
+    lxc_exec "$chassis" "microovn.ovn-nbctl set Logical_Router_Port $lrp_b external_ids:microovn-bgp-attach=true external_ids:microovn-bgp-peers=$tor_asn@$peer_ll_b external_ids:microovn-bgp-advertise-table=$advert_b"
+
+    echo "# ($chassis) Waiting for both redirects to be provisioned" >&3
+    wait_until "attach_redirect_set $chassis $lrp_a" false 60
+    wait_until "attach_redirect_set $chassis $lrp_b" false 60
+
+    # Each provider keeps its own owner-set VRF table.
+    run lxc_exec "$chassis" "microovn.ovn-nbctl get Logical_Router $lr_a options:dynamic-routing-vrf-id"
+    assert_output --partial "$learn_a"
+    run lxc_exec "$chassis" "microovn.ovn-nbctl get Logical_Router $lr_b options:dynamic-routing-vrf-id"
+    assert_output --partial "$learn_b"
+
+    # The rendered BIRD config is the per-provider multi-provider form: distinct
+    # BIRD routing tables, VRF directives and advertise tables per provider.
+    run lxc_exec "$chassis" \
+        "grep -q 'ipv4 table attach_0;' /var/snap/microovn/common/data/bird/bird.conf && \
+         grep -q 'ipv4 table attach_1;' /var/snap/microovn/common/data/bird/bird.conf && \
+         grep -q 'vrf \"ovnvrf$learn_a\"' /var/snap/microovn/common/data/bird/bird.conf && \
+         grep -q 'vrf \"ovnvrf$learn_b\"' /var/snap/microovn/common/data/bird/bird.conf && \
+         grep -q 'kernel table $advert_a' /var/snap/microovn/common/data/bird/bird.conf && \
+         grep -q 'kernel table $advert_b' /var/snap/microovn/common/data/bird/bird.conf"
+    assert_success
+
+    echo "# ($chassis) Waiting on both BGP sessions" >&3
+    wait_until "attach_bgp_established $chassis" false 60
+    wait_until "attach_protocol_established $chassis uplink_1_peer_0" false 60
+
+    echo "# ($chassis) Waiting on defaults learned into each provider VRF" >&3
+    wait_until "attach_default_route $chassis $learn_a" false 60
+    wait_until "attach_default_route $chassis $learn_b" false 60
+
+    echo "# ($chassis) Detaching both providers" >&3
+    lxc_exec "$chassis" "microovn.ovn-nbctl remove Logical_Router_Port $lrp_a external_ids microovn-bgp-attach"
+    lxc_exec "$chassis" "microovn.ovn-nbctl remove Logical_Router_Port $lrp_b external_ids microovn-bgp-attach"
+    wait_until "attach_redirect_gone $chassis $lrp_a" false 60
+    wait_until "attach_redirect_gone $chassis $lrp_b" false 60
+    wait_until "attach_bird_config_gone $chassis" false 30
+
+    # Tear down the externally-owned topology this fixture created.
+    lxc_exec "$chassis" "microovn.ovs-vsctl --if-exists del-br $bridge_a" || true
+    lxc_exec "$chassis" "microovn.ovs-vsctl --if-exists del-br $bridge_b" || true
+    lxc_exec "$chassis" "microovn.ovn-nbctl --if-exists ls-del $ls_a" || true
+    lxc_exec "$chassis" "microovn.ovn-nbctl --if-exists ls-del $ls_b" || true
+    lxc_exec "$chassis" "microovn.ovn-nbctl --if-exists lr-del $lr_a" || true
+    lxc_exec "$chassis" "microovn.ovn-nbctl --if-exists lr-del $lr_b" || true
+
+    # The shared teardown only resets eth1 on the peer; leave eth2 clean too.
+    lxc_exec "$BGP_PEER" "ip addr flush dev $BGP_FABRIC_INT_IFACE" || true
+    lxc_exec "$BGP_PEER" "ip link set $BGP_FABRIC_INT_IFACE down" || true
+    lxc_exec "$BGP_PEER" "ip link set $BGP_FABRIC_INT_IFACE up" || true
 }
 
 bgp_attach_register_test_functions
