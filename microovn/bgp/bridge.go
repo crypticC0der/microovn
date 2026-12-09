@@ -494,10 +494,10 @@ func validateBridgeAddressing(peers []types.Peer, discover bool, localIP netip.A
 }
 
 // resolveBridgeLearnTable resolves the single learn-table id for this chassis's
-// bridge-peering targets, mirroring resolveChassisLearnTable but over the
-// anchor routers. A router with an owner-set vrf-id (or an already-enabled
-// dynamic-routing tunnel_key) pins the value; otherwise microovn defaults to
-// the Neutron chassis-router convention (10).
+// bridge-peering targets (bridge-peering keeps the single-VRF-per-chassis model,
+// unlike attach's per-provider tables). A router with an owner-set vrf-id (or an
+// already-enabled dynamic-routing tunnel_key) pins the value; otherwise microovn
+// defaults to the Neutron chassis-router convention (10).
 func resolveBridgeLearnTable(ctx context.Context, s microTypes.State, targets []bridgeTarget) (uint32, error) {
 	var learn uint32
 	for _, t := range targets {

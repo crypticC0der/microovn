@@ -292,6 +292,92 @@ func TestAttachBirdConfigAdvertiseEqualsLearn(t *testing.T) {
 	}
 }
 
+func TestAttachBirdConfigMultiProvider(t *testing.T) {
+	cfg := attachConfig{
+		RouterID:       "192.0.2.1",
+		LocalASN:       65101,
+		AdvertiseTable: 42,
+		LearnTable:     10,
+		Targets: []attachTarget{
+			{RouterPort: "prov-a", LearnTable: 100, Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}},
+			{RouterPort: "prov-b", LearnTable: 200, Peers: []types.Peer{{Address: "fe80::1", ASN: 65003}}},
+		},
+	}
+
+	if !attachMultiProvider(cfg) {
+		t.Fatal("expected multi-provider detection for targets on distinct learn tables")
+	}
+
+	bird := attachBirdConfig(cfg)
+	for _, want := range []string{
+		"ipv4 table attach_0;",
+		"ipv4 table attach_1;",
+		"ipv4 table attach_0_learned;",
+		"ipv4 table attach_1_learned;",
+		`vrf "ovnvrf100"`,
+		`vrf "ovnvrf200"`,
+		"kernel table 100",
+		"kernel table 200",
+		`proto = "advertisements_0"`,
+		`proto = "advertisements_1"`,
+		"table attach_0;",
+		"table attach_1;",
+	} {
+		if !strings.Contains(bird, want) {
+			t.Errorf("multi-provider render missing %q:\n%s", want, bird)
+		}
+	}
+
+	// Each provider's BGP session imports into its own BIRD table and exports
+	// only its own advertisements protocol.
+	if strings.Count(bird, "protocol bgp ") != 2 {
+		t.Errorf("expected 2 bgp protocols, got:\n%s", bird)
+	}
+}
+
+func TestAttachBirdConfigMultiProviderCollapse(t *testing.T) {
+	cfg := attachConfig{
+		RouterID:       "192.0.2.1",
+		LocalASN:       65101,
+		AdvertiseTable: 42,
+		LearnTable:     10,
+		Targets: []attachTarget{
+			{RouterPort: "prov-a", LearnTable: 100, AdvertiseTable: 100, Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}},
+		},
+	}
+
+	bird := attachBirdConfig(cfg)
+	if strings.Contains(bird, "protocol pipe") || strings.Contains(bird, "protocol kernel egress") {
+		t.Fatalf("collapsed provider must not emit a pipe/egress:\n%s", bird)
+	}
+	for _, want := range []string{
+		"ipv4 table attach_0;",
+		"kernel table 100",
+		"export filter { if source = RTS_BGP && (net = 0.0.0.0/0) then accept; reject; };",
+	} {
+		if !strings.Contains(bird, want) {
+			t.Errorf("collapsed multi-provider render missing %q:\n%s", want, bird)
+		}
+	}
+}
+
+func TestAttachMultiProviderSharedTableStaysSingle(t *testing.T) {
+	cfg := attachConfig{
+		RouterID:       "192.0.2.1",
+		LocalASN:       65101,
+		AdvertiseTable: 42,
+		LearnTable:     10,
+		Targets: []attachTarget{
+			{RouterPort: "prov-a", Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}},
+			{RouterPort: "prov-b", Peers: []types.Peer{{Address: "fe80::1", ASN: 65003}}},
+		},
+	}
+
+	if attachMultiProvider(cfg) {
+		t.Fatal("targets on the default learn table must stay on the single-provider render")
+	}
+}
+
 func TestParseLrpNetworks(t *testing.T) {
 	cases := []struct {
 		in   string

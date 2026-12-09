@@ -118,6 +118,23 @@ type attachTarget struct {
 	// the literal host bits, so this is both the address and the containment
 	// mask). The zero value means the uplink is unnumbered.
 	LocalIP netip.Prefix
+	// LearnTable is the VRF table the target's LRP announces routes into. It is
+	// resolved from the target's router (owner-set dynamic-routing-vrf-id, or
+	// the router's dynamic-routing tunnel_key) so multiple provider routers can
+	// each ride their own table. Zero means the router pinned none and the
+	// chassis-wide default (cfg.LearnTable) applies.
+	LearnTable uint32
+	// LocalASN is a per-target ASN override (0 = use the chassis-wide default),
+	// read from the LRP's microovn-bgp-asn external-id.
+	LocalASN uint32
+	// AdvertiseTable is a per-target advertise-table override (0 = chassis-wide
+	// default), read from the LRP's microovn-bgp-advertise-table external-id.
+	AdvertiseTable uint32
+	// ImportPolicy is a per-target import-filter override (ImportSet reports
+	// whether one was declared), read from the LRP's
+	// microovn-bgp-import-filter external-id.
+	ImportPolicy importPolicy
+	ImportSet    bool
 }
 
 // attachConfig is the resolved, chassis-wide desired attach state.
@@ -581,7 +598,7 @@ func ownDynamicRouting(ctx context.Context, s microTypes.State, cfg attachConfig
 	if current, err := nbGetIfExists(ctx, s, "Logical_Router", target.Router, "options:dynamic-routing-vrf-id"); err != nil {
 		return err
 	} else if strings.TrimSpace(current) == "" {
-		if err := ownOption(ctx, s, attachOrigVrfID+target.Router, "Logical_Router", target.Router, "dynamic-routing-vrf-id", strconv.FormatUint(uint64(cfg.LearnTable), 10)); err != nil {
+		if err := ownOption(ctx, s, attachOrigVrfID+target.Router, "Logical_Router", target.Router, "dynamic-routing-vrf-id", strconv.FormatUint(uint64(effectiveLearnTable(cfg, target)), 10)); err != nil {
 			return fmt.Errorf("failed to set dynamic-routing-vrf-id on router %s: %w", target.Router, err)
 		}
 	}
@@ -901,6 +918,48 @@ func resolveAttachTarget(ctx context.Context, s microTypes.State, lrp string, ro
 		}
 	}
 
+	// Learn table (per-router VRF): resolved from the target's router now so a
+	// multi-provider deployment can place each provider on its own table. Zero
+	// (router pins none) means the chassis-wide default applies.
+	if learn, known, err := knownLearnTable(ctx, s, router); err != nil {
+		return target, err
+	} else if known {
+		target.LearnTable = learn
+	}
+
+	// Per-target knobs (provider-scoped, read from the LRP's external_ids — the
+	// same source the peers marker lives on). Absent = chassis-wide default.
+	if raw, err := nbGetIfExists(ctx, s, "Logical_Router_Port", lrp, "external_ids:"+attachAsnKey); err != nil {
+		return target, err
+	} else if raw = strings.TrimSpace(raw); raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil || n == 0 {
+			return target, fmt.Errorf("router port %s has invalid %s: %q", lrp, attachAsnKey, raw)
+		}
+		target.LocalASN = uint32(n)
+	}
+
+	if raw, err := nbGetIfExists(ctx, s, "Logical_Router_Port", lrp, "external_ids:"+attachAdvertiseKey); err != nil {
+		return target, err
+	} else if raw = strings.TrimSpace(raw); raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			return target, fmt.Errorf("router port %s has invalid %s: %q", lrp, attachAdvertiseKey, raw)
+		}
+		target.AdvertiseTable = uint32(n)
+	}
+
+	if raw, err := nbGetIfExists(ctx, s, "Logical_Router_Port", lrp, "external_ids:"+attachImportKey); err != nil {
+		return target, err
+	} else if raw = strings.TrimSpace(raw); raw != "" {
+		imp, err := parseImportPolicy(raw)
+		if err != nil {
+			return target, fmt.Errorf("router port %s has invalid %s: %w", lrp, attachImportKey, err)
+		}
+		target.ImportPolicy = imp
+		target.ImportSet = true
+	}
+
 	return target, nil
 }
 
@@ -981,6 +1040,33 @@ func classifyNumbered(networks []netip.Prefix, peers []types.Peer) (netip.Prefix
 	default:
 		return netip.Prefix{}, false, fmt.Errorf("numbered uplink IPv4 peers span multiple LRP networks (%d); put them in a single transit network", len(matches))
 	}
+}
+
+// effectiveLearnTable returns the VRF table a target's LRP uses: the target's
+// own resolved table when its router pins one, otherwise the chassis default.
+func effectiveLearnTable(cfg attachConfig, target attachTarget) uint32 {
+	if target.LearnTable != 0 {
+		return target.LearnTable
+	}
+	return cfg.LearnTable
+}
+
+// effectiveLocalASN returns the BGP local AS a target peers with: the target's
+// override when declared, otherwise the chassis-wide default.
+func effectiveLocalASN(cfg attachConfig, target attachTarget) uint32 {
+	if target.LocalASN != 0 {
+		return target.LocalASN
+	}
+	return cfg.LocalASN
+}
+
+// effectiveAdvertiseTable returns the advertise table a target reads its /32s
+// from: the target's override when declared, otherwise the chassis-wide table.
+func effectiveAdvertiseTable(cfg attachConfig, target attachTarget) uint32 {
+	if target.AdvertiseTable != 0 {
+		return target.AdvertiseTable
+	}
+	return cfg.AdvertiseTable
 }
 
 // readAttachKnobs reads the chassis-wide knobs from Open_vSwitch external_ids.
@@ -1065,35 +1151,6 @@ func knownLearnTable(ctx context.Context, s microTypes.State, router string) (ui
 	}
 
 	return 0, false, nil
-}
-
-// resolveChassisLearnTable resolves the single learn-table id for this chassis's
-// attachments. v2 keeps the single-VRF-per-chassis model: every target must end
-// up on the same table. A router with an owner-set vrf-id (or an already-enabled
-// dynamic-routing tunnel_key) pins the value; a router with neither adopts the
-// same value (microovn provisions the default). If none determine it, microovn
-// defaults to the Neutron chassis-router convention (10). Conflicting
-// deterministic values are an error.
-func resolveChassisLearnTable(ctx context.Context, s microTypes.State, targets []attachTarget) (uint32, error) {
-	var learn uint32
-	for _, t := range targets {
-		id, known, err := knownLearnTable(ctx, s, t.Router)
-		if err != nil {
-			return 0, err
-		}
-		if !known {
-			continue
-		}
-		if learn == 0 {
-			learn = id
-		} else if id != learn {
-			return 0, fmt.Errorf("attach targets span multiple VRF tables (%d and %d); single VRF per chassis is required", id, learn)
-		}
-	}
-	if learn != 0 {
-		return learn, nil
-	}
-	return defaultLearnTable, nil
 }
 
 // datapathTunnelKey looks up the Datapath_Binding.tunnel_key for a logical
@@ -1202,8 +1259,8 @@ func preflightAttach(ctx context.Context, s microTypes.State, cfg attachConfig, 
 	// provisions it in attachUplink), so it never conflicts here.
 	if tLearn, known, err := knownLearnTable(ctx, s, target.Router); err != nil {
 		return err
-	} else if known && tLearn != cfg.LearnTable {
-		return fmt.Errorf("router %s VRF table %d differs from the chassis VRF %d", target.Router, tLearn, cfg.LearnTable)
+	} else if known && tLearn != effectiveLearnTable(cfg, target) {
+		return fmt.Errorf("router %s VRF table %d differs from its resolved learn table %d", target.Router, tLearn, effectiveLearnTable(cfg, target))
 	}
 
 	// A custom VRF name is not supported: attach relies on the default
@@ -1211,7 +1268,7 @@ func preflightAttach(ctx context.Context, s microTypes.State, cfg attachConfig, 
 	// silently using the wrong device name.
 	if vrfName, err := nbGetIfExists(ctx, s, "Logical_Router", target.Router, "options:dynamic-routing-vrf-name"); err != nil {
 		return err
-	} else if v := strings.TrimSpace(vrfName); v != "" && v != getVrfName(strconv.FormatUint(uint64(cfg.LearnTable), 10)) {
+	} else if v := strings.TrimSpace(vrfName); v != "" && v != getVrfName(strconv.FormatUint(uint64(effectiveLearnTable(cfg, target)), 10)) {
 		return fmt.Errorf("router %s sets dynamic-routing-vrf-name=%q; attach requires the default ovnvrf<N> naming", target.Router, v)
 	}
 
@@ -1262,7 +1319,7 @@ func preflightAttach(ctx context.Context, s microTypes.State, cfg attachConfig, 
 func attachConverged(ctx context.Context, s microTypes.State, cfg attachConfig, target attachTarget) bool {
 	host, ovs := attachInterfaces(target.RouterPort)
 	lsp := attachPortName(s.Name(), target.RouterPort)
-	vrf := getVrfName(strconv.FormatUint(uint64(cfg.LearnTable), 10))
+	vrf := getVrfName(strconv.FormatUint(uint64(effectiveLearnTable(cfg, target)), 10))
 
 	// Host veth must exist, carry the LRP's MAC and be enslaved to the OVN VRF.
 	linkOut, err := shared.RunCommand(ctx, "ip", "-d", "link", "show", "dev", host)
@@ -1411,7 +1468,7 @@ func mappingContains(mapping string, key string, value string) bool {
 func attachUplink(ctx context.Context, s microTypes.State, cfg attachConfig, target attachTarget) error {
 	host, ovs := attachInterfaces(target.RouterPort)
 	lsp := attachPortName(s.Name(), target.RouterPort)
-	vrf := getVrfName(strconv.FormatUint(uint64(cfg.LearnTable), 10))
+	vrf := getVrfName(strconv.FormatUint(uint64(effectiveLearnTable(cfg, target)), 10))
 
 	// Already converged? Return early so the steady-state tick doesn't churn
 	// subprocess calls, but still repair a partial attach from an earlier tick.
@@ -1678,6 +1735,178 @@ func attachBirdConfig(cfg attachConfig) string {
 	return renderBirdConfig(&cfg, nil)
 }
 
+// attachMultiProvider reports whether the attach render must use the
+// per-provider path: any target resolves to a non-default learn table (its
+// router pins its own dynamic-routing-vrf-id) or a non-chassis advertise
+// table. The default single-VRF render otherwise handles any number of targets
+// that all ride the chassis learn/advertise tables.
+func attachMultiProvider(cfg attachConfig) bool {
+	for _, t := range cfg.Targets {
+		if effectiveLearnTable(cfg, t) != cfg.LearnTable || effectiveAdvertiseTable(cfg, t) != cfg.AdvertiseTable {
+			return true
+		}
+	}
+	return false
+}
+
+// resolvedAttach is a single attach target with its effective per-provider
+// render values (learn table, advertise table, ASN and import/pipe filters).
+type resolvedAttach struct {
+	target     attachTarget
+	learn      uint32
+	advertise  uint32
+	asn        uint32
+	importLine string
+	pipeFilter string
+}
+
+// resolveAttach flattens the attach config into per-target effective values.
+func resolveAttach(cfg attachConfig) []resolvedAttach {
+	out := make([]resolvedAttach, 0, len(cfg.Targets))
+	for _, t := range cfg.Targets {
+		r := resolvedAttach{
+			target:    t,
+			learn:     effectiveLearnTable(cfg, t),
+			advertise: effectiveAdvertiseTable(cfg, t),
+			asn:       effectiveLocalASN(cfg, t),
+		}
+		imp := cfg.ImportPolicy
+		if t.ImportSet {
+			imp = t.ImportPolicy
+		}
+		r.importLine = imp.importLine()
+		r.pipeFilter = imp.pipeExportFilter()
+		out = append(out, r)
+	}
+	return out
+}
+
+// renderAttachMulti renders the BIRD configuration for multi-provider attach:
+// every provider is its own OVN logical router with its own learn table (VRF)
+// and advertise table. Because all providers are IPv4, BIRD's shared master4
+// would conflate their learned routes (one winning default would be egressed
+// into every provider's VRF), so each provider gets its own BIRD routing table
+// ("attach_N": its BGP sessions import into it and its advertisements kernel
+// protocol learns the provider's /32s into it), and a per-provider pipe+egress
+// moves RTS_BGP routes into that provider's learn table. A provider whose
+// advertise table equals its learn table collapses to a single kernel protocol
+// (BIRD allows only one kernel syncer per kernel table). It is mutually
+// exclusive with bridge-peering (the reconciler enforces one datapath), so this
+// render does not compose the bridge block.
+func renderAttachMulti(cfg attachConfig) string {
+	var b strings.Builder
+
+	fmt.Fprintf(&b, "# Generated by microovn attach mode.\nlog syslog all;\nrouter id %s;\nprotocol device {}\n", cfg.RouterID)
+	b.WriteString("protocol bfd {\n strict bind yes;\n")
+	if cfg.Underlay != nil {
+		b.WriteString(underlayBfdInterfaces(*cfg.Underlay))
+	}
+	b.WriteString("}\n")
+
+	resolved := resolveAttach(cfg)
+	for i, r := range resolved {
+		collapsed := r.advertise != 0 && r.advertise == r.learn
+		fmt.Fprintf(&b, "ipv4 table attach_%d;\n", i)
+		if !collapsed {
+			fmt.Fprintf(&b, "ipv4 table attach_%d_learned;\n", i)
+		}
+
+		if collapsed {
+			fmt.Fprintf(&b, `protocol kernel advertisements_%d {
+ kernel table %d;
+ learn;
+ ipv4 {
+  table attach_%d;
+  import filter { if net.len = 32 then accept; reject; };
+  export filter { %s };
+ };
+}
+`, i, r.advertise, i, r.pipeFilter)
+			continue
+		}
+
+		fmt.Fprintf(&b, `protocol kernel advertisements_%d {
+ kernel table %d;
+ learn;
+ ipv4 {
+  table attach_%d;
+  import filter { if net.len = 32 then accept; reject; };
+  export none;
+ };
+}
+`, i, r.advertise, i)
+		fmt.Fprintf(&b, `protocol pipe to_ovn_%d {
+ table attach_%d;
+ peer table attach_%d_learned;
+ import none;
+ export filter { %s };
+}
+protocol kernel egress_%d {
+ kernel table %d;
+ ipv4 { table attach_%d_learned; import none; export all; };
+}
+`, i, i, i, r.pipeFilter, i, r.learn, i)
+	}
+
+	for i, r := range resolved {
+		vrf := getVrfName(strconv.FormatUint(uint64(r.learn), 10))
+		host, _ := attachInterfaces(r.target.RouterPort)
+		for j, p := range r.target.Peers {
+			if r.target.LocalIP.IsValid() {
+				fmt.Fprintf(&b, `protocol bgp uplink_%d_peer_%d {
+ vrf "%s";
+ local as %d;
+ local %s;
+ neighbor %s as %d;
+ ipv4 {
+  table attach_%d;
+  next hop self;
+  %s
+  export filter {
+   if proto = "advertisements_%d" && net.len = 32 && defined(krt_metric) then {
+    bgp_med = krt_metric;
+    accept;
+   }
+   reject;
+  };
+ };
+ bfd { passive yes; };
+}
+`, i, j, vrf, r.asn, r.target.LocalIP.Addr(), p.Address, p.ASN, i, r.importLine, i)
+				continue
+			}
+			fmt.Fprintf(&b, `protocol bgp uplink_%d_peer_%d {
+ vrf "%s";
+ interface "%s";
+ local as %d;
+ neighbor %s as %d;
+ ipv4 {
+  table attach_%d;
+  extended next hop on;
+  require extended next hop on;
+  next hop self;
+  %s
+  export filter {
+   if proto = "advertisements_%d" && net.len = 32 && defined(krt_metric) then {
+    bgp_med = krt_metric;
+    accept;
+   }
+   reject;
+  };
+ };
+ bfd { passive yes; };
+}
+`, i, j, vrf, host, r.asn, p.Address, p.ASN, i, r.importLine, i)
+		}
+	}
+
+	if cfg.Underlay != nil {
+		b.WriteString(underlayComposeBlock(*cfg.Underlay))
+	}
+
+	return b.String()
+}
+
 // renderBirdConfig renders the composed BIRD configuration for the node,
 // unifying the attach render and the bridge-peering render into one daemon:
 //
@@ -1695,6 +1924,10 @@ func attachBirdConfig(cfg attachConfig) string {
 //
 // attach and bridge are both optional; at least one is set by the reconciler.
 func renderBirdConfig(attach *attachConfig, bridge *bridgeConfig) string {
+	if attach != nil && attachMultiProvider(*attach) {
+		return renderAttachMulti(*attach)
+	}
+
 	var b strings.Builder
 
 	var routerID string

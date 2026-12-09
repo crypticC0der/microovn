@@ -209,13 +209,12 @@ func ReconcileAttach(ctx context.Context, s microTypes.State) error {
 
 	// Learn tables: attach and bridge-peering resolve independently (they anchor
 	// distinct routers). Each defaults to the Neutron chassis-router convention
-	// (10) when nothing pins it.
+	// (10) when nothing pins it. Attach resolves a per-target (per-router) learn
+	// table during discovery; this chassis-wide value is only the fallback for
+	// a target whose router pins none.
 	var attachLearn uint32
 	if len(attachTargets) > 0 {
-		attachLearn, err = resolveChassisLearnTable(ctx, s, attachTargets)
-		if err != nil {
-			return err
-		}
+		attachLearn = defaultLearnTable
 	}
 	var bridgeLearn uint32
 	if len(bridgeTargets) > 0 {
@@ -287,7 +286,7 @@ func ReconcileAttach(ctx context.Context, s microTypes.State) error {
 	}
 	var convergedAttach []attachTarget
 	for _, t := range attachTargets {
-		if err := validateAttachAddressing(t.Peers, t.LocalIP, asn); err != nil {
+		if err := validateAttachAddressing(t.Peers, t.LocalIP, effectiveLocalASN(*cfg, t)); err != nil {
 			logger.Warnf("attach addressing invalid for %s: %v", t.RouterPort, err)
 			continue
 		}
