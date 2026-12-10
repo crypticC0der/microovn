@@ -83,14 +83,23 @@ attach_peer_link_local_is_set() {
     [ -n "$(attach_peer_link_local "$container" "$iface")" ]
 }
 
-# attach_port_name LRP — the computed dynamic-routing-port-name microovn stamps on
-# an attached LRP (mirrors attachPortName/attachInterfaces in microovn/bgp).
+# attach_port_name LRP — the redirect LSP name microovn derives for an attachment
+# (mirrors attachPortName in microovn/bgp).
 attach_port_name() {
     local lrp=$1
     local chassis="$TEST_CONTAINER"
     local ovs
     ovs="mp$(printf '%s' "$lrp" | sha256sum | cut -c1-8)o"
     echo "microovn-bgp-${chassis}-${ovs}"
+}
+
+# attach_host_port LRP — the speaker interface name microovn derives for an
+# attachment (mirrors attachInterfaces in microovn/bgp). For unnumbered it is a
+# single OVS internal port whose link-local is the LRP's (same MAC) — the
+# unnumbered session source, and also the dynamic-routing-port-name + mapping key.
+attach_host_port() {
+    local lrp=$1
+    echo "mp$(printf '%s' "$lrp" | sha256sum | cut -c1-8)b"
 }
 
 # attach_learn_table LR — the dynamic-routing-vrf-id microovn allocated (or
@@ -337,7 +346,7 @@ bgp_attach_register_test_functions() {
         -- attach_bridge_peering_discover
 
     bats_test_function \
-        --description "Multiple provider VLANs on one bridge (numbered + discover)" \
+        --description "Multiple numbered provider VLANs on one bridge" \
         -- attach_bridge_peering_per_vlan
 
     bats_test_function \
@@ -401,7 +410,7 @@ attach_external_router() {
             -- lsp-set-addresses lsp-$lr router \
             -- lsp-add $ls lsp-$ls-localnet \
             -- lsp-set-type lsp-$ls-localnet localnet \
-            -- lsp-set-options lsp-$ls-localnet network_name=$physnet \
+            -- lsp-set-options lsp-$ls-localnet network_name=$physnet localnet_learn_fdb=true \
             -- lsp-set-addresses lsp-$ls-localnet unknown"
 
     echo "# ($chassis) Stamping attach marker and peers (optional knobs pinned)" >&3
@@ -413,31 +422,43 @@ attach_external_router() {
     echo "# ($chassis) Waiting for the reconciler to attach (next 30s tick)" >&3
     wait_until "attach_redirect_set $chassis $lrp" false 60
 
-    # MicroOVN owns the dynamic-routing plumbing (v2): it enables dynamic-routing,
-    # defaults the vrf-id (10, the Neutron chassis-router convention), and stamps
-    # maintain-vrf + the computed port-name.
+    # MicroOVN owns the dynamic-routing plumbing (v2): dynamic-routing=true, a
+    # plain learn table (vrf-id 10), no maintain-vrf/VRF, and redistribute=nat.
+    # The unnumbered speaker is a single OVS internal port (option-2).
     learn_table=$(attach_learn_table "$lr")
     assert_equal "10" "$learn_table"
-    port_name=$(attach_port_name "$lrp")
+    port_name=$(attach_host_port "$lrp")
+    lsp_name=$(attach_port_name "$lrp")
     run lxc_exec "$chassis" "microovn.ovn-nbctl get Logical_Router $lr options:dynamic-routing"
     assert_success
     assert_output --regexp '^"?true"?$'
-    run lxc_exec "$chassis" "microovn.ovn-nbctl get Logical_Router_Port $lrp options:dynamic-routing-maintain-vrf"
+    run lxc_exec "$chassis" "microovn.ovn-nbctl get Logical_Router_Port $lrp options:dynamic-routing-redistribute"
     assert_success
-    assert_output --regexp '^"?true"?$'
+    assert_output --partial "nat"
     run lxc_exec "$chassis" "microovn.ovn-nbctl get Logical_Router_Port $lrp options:dynamic-routing-port-name"
     assert_success
     assert_output --partial "$port_name"
+    run lxc_exec "$chassis" "microovn.ovn-nbctl get Logical_Router_Port $lrp options:dynamic-routing-maintain-vrf"
+    assert_failure
     run lxc_exec "$chassis" "ip link show dev ovnvrf$learn_table"
+    assert_failure
+
+    # The speaker is an OVS internal port on the integration bridge, bound to our
+    # redirect LSP via iface-id.
+    run lxc_exec "$chassis" "microovn.ovs-vsctl get Interface $port_name type"
     assert_success
+    assert_output --partial "internal"
+    run lxc_exec "$chassis" "microovn.ovs-vsctl get Interface $port_name external_ids:iface-id"
+    assert_success
+    assert_output --partial "$lsp_name"
 
     # routing-protocols must be exactly BGP,BFD while attached so OVN redirects
-    # both BGP and BFD to the attachment veth.
+    # both BGP and BFD to the attachment.
     run lxc_exec "$chassis" "microovn.ovn-nbctl get Logical_Router_Port $lrp options:routing-protocols"
     assert_success
     assert_output --regexp '^"?BGP,BFD"?$'
 
-    # dynamic-routing-port-mapping must record the attachment veth.
+    # dynamic-routing-port-mapping must record the speaker.
     run lxc_exec "$chassis" "microovn.ovs-vsctl get Open_vSwitch . external-ids:dynamic-routing-port-mapping"
     assert_success
     assert_output --partial "$port_name="
@@ -473,6 +494,9 @@ attach_external_router() {
 
     echo "# ($BGP_PEER) Waiting to receive $advertised_ip/32 over BGP" >&3
     wait_until "container_has_ipv4_route $BGP_PEER $advertised_ip $BGP_CONTAINER_INT_IFACE" false 60
+    # The ToR must see the FIP next-hop as the LRP link-local (the internal port
+    # shares the LRP MAC, so its EUI-64 link-local is the LRP's).
+    wait_until "frr_nexthop_is $BGP_PEER $advertised_ip fe80::ff:fe00:2" false 60
     lxc_exec "$chassis" "ip route del $advertised_ip/32 table $advertise_table"
 
     echo "# ($chassis) Removing the attach marker to detach" >&3
@@ -495,6 +519,8 @@ attach_external_router() {
     run lxc_exec "$chassis" "microovn.ovn-nbctl get Logical_Router $lr options:dynamic-routing-vrf-id"
     assert_failure
     run lxc_exec "$chassis" "microovn.ovn-nbctl get Logical_Router_Port $lrp options:dynamic-routing-maintain-vrf"
+    assert_failure
+    run lxc_exec "$chassis" "microovn.ovn-nbctl get Logical_Router_Port $lrp options:dynamic-routing-redistribute"
     assert_failure
     run lxc_exec "$chassis" "microovn.ovn-nbctl get Logical_Router_Port $lrp options:dynamic-routing-port-name"
     assert_failure
@@ -557,7 +583,7 @@ attach_external_router_numbered() {
             -- lsp-set-addresses lsp-$lr router \
             -- lsp-add $ls lsp-$ls-localnet \
             -- lsp-set-type lsp-$ls-localnet localnet \
-            -- lsp-set-options lsp-$ls-localnet network_name=$physnet \
+            -- lsp-set-options lsp-$ls-localnet network_name=$physnet localnet_learn_fdb=true \
             -- lsp-set-addresses lsp-$ls-localnet unknown"
 
     echo "# ($chassis) Stamping attach marker and peers (optional knobs pinned)" >&3
@@ -692,7 +718,7 @@ attach_external_router_import_filter() {
             -- lsp-set-addresses lsp-$lr router \
             -- lsp-add $ls lsp-$ls-localnet \
             -- lsp-set-type lsp-$ls-localnet localnet \
-            -- lsp-set-options lsp-$ls-localnet network_name=$physnet \
+            -- lsp-set-options lsp-$ls-localnet network_name=$physnet localnet_learn_fdb=true \
             -- lsp-set-addresses lsp-$ls-localnet unknown"
 
     echo "# ($chassis) Stamping attach marker and peers (explicit advertise-table override + import filter)" >&3
@@ -810,7 +836,7 @@ attach_external_router_with_underlay() {
             -- lsp-set-addresses lsp-$lr router \
             -- lsp-add $ls lsp-$ls-localnet \
             -- lsp-set-type lsp-$ls-localnet localnet \
-            -- lsp-set-options lsp-$ls-localnet network_name=$physnet \
+            -- lsp-set-options lsp-$ls-localnet network_name=$physnet localnet_learn_fdb=true \
             -- lsp-set-addresses lsp-$ls-localnet unknown"
 
     local peer_ll
@@ -1280,7 +1306,7 @@ attach_interconnect() {
             -- lsp-set-addresses lsp-$lr router \
             -- lsp-add $ls lsp-$ls-localnet \
             -- lsp-set-type lsp-$ls-localnet localnet \
-            -- lsp-set-options lsp-$ls-localnet network_name=$physnet \
+            -- lsp-set-options lsp-$ls-localnet network_name=$physnet localnet_learn_fdb=true \
             -- lsp-set-addresses lsp-$ls-localnet unknown"
 
     echo "# ($chassis) Creating the Neutron interconnect topology ($provider_physnet)" >&3
@@ -1366,20 +1392,23 @@ frr_nexthop_is() {
 
 # attach_bridge_peering_discover
 #
-# The unnumbered bridge-peering datapath: the bridge carries
-# microovn-bgp-peers=discover (no declared peer, no bridge IPv4), BIRD runs a
-# radv peer-discovery chain on the bridge, discovers the FRR ToR's link-local
-# from its Router Advertisements and spawns an unnumbered IPv6 eBGP session
-# carrying IPv4 over RFC 8950 extended next hop. Asserts Established + the FRR
-# peer receives the advertised route with the session-source link-local as next
-# hop, then a clean detach on external-id removal.
+# The unnumbered bridge-peering datapath now runs through the redirect internals:
+# the bridge carries microovn-bgp-peers=discover (no declared peer, no bridge
+# IPv4), microovn redirects the addressless anchor LRP's BGP to a single OVS
+# internal port (no veth, no VRF) and BIRD sources the LRP's link-local,
+# advertising that link-local as the IPv4 next hop (RFC 8950 extended next hop).
+# Asserts Established + the FRR
+# peer receives the advertised route with the LRP's link-local as next hop, then
+# a clean detach on external-id removal.
 attach_bridge_peering_discover() {
     local chassis="$TEST_CONTAINER"
     local tor_asn=4200000100
     local host_asn=4210000001
     local router_id=192.0.2.1
+    local physnet=extnet
     local bridge=br-bgp
     local lr=lr-ext
+    local ls=ls-ext
     local lrp=lrp-ext
 
     # Defensive: clear any leftover owner topology from a prior fixture so the
@@ -1390,58 +1419,78 @@ attach_bridge_peering_discover() {
     lxc_exec "$BGP_PEER" "ip link set $BGP_CONTAINER_INT_IFACE up"
     wait_until "attach_peer_link_local_is_set $BGP_PEER $BGP_CONTAINER_INT_IFACE" false 30
     frr_start_bgp_unnumbered "$BGP_PEER" "$tor_asn" "$BGP_CONTAINER_INT_IFACE"
-    frr_send_ra "$BGP_PEER" "$BGP_CONTAINER_INT_IFACE" "2001:db8:eb::/64"
 
-    echo "# ($chassis) Creating the owner peering bridge (discover sentinel)" >&3
+    echo "# ($chassis) Creating the operator bridge, provider topology and anchor LRP" >&3
     lxc_exec "$chassis" "microovn.ovs-vsctl add-br $bridge"
     lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge $OVN_CONTAINER_INT_IFACE"
+    lxc_exec "$chassis" "microovn.ovs-vsctl set Open_vSwitch . external-ids:ovn-bridge-mappings=$physnet:$bridge"
     lxc_exec "$chassis" "ip link set $bridge up"
     lxc_exec "$chassis" "microovn.ovs-vsctl set bridge $bridge external-ids:microovn-bgp-peers=discover"
 
-    echo "# ($chassis) Creating the addressless anchor LRP" >&3
+    # The addressless anchor LRP is wired to a provider switch via a localnet
+    # (with localnet_learn_fdb so OVN learns the ToR MAC and return traffic
+    # egresses), mirroring the attach fixture, and carries the owner-set
+    # dynamic-routing-port-name back-compat anchor.
     lxc_exec "$chassis" \
         "microovn.ovn-nbctl \
             lr-add $lr \
             -- set Logical_Router $lr options:chassis=$chassis \
             -- lrp-add $lr $lrp 02:00:00:00:00:02 \
-            -- set Logical_Router_Port $lrp options:dynamic-routing-port-name=$bridge"
+            -- set Logical_Router_Port $lrp options:dynamic-routing-port-name=$bridge \
+            -- ls-add $ls \
+            -- lsp-add $ls lsp-$lr \
+            -- lsp-set-type lsp-$lr router \
+            -- lsp-set-options lsp-$lr router-port=$lrp \
+            -- lsp-set-addresses lsp-$lr router \
+            -- lsp-add $ls lsp-$ls-localnet \
+            -- lsp-set-type lsp-$ls-localnet localnet \
+            -- lsp-set-options lsp-$ls-localnet network_name=$physnet localnet_learn_fdb=true \
+            -- lsp-set-addresses lsp-$ls-localnet unknown"
 
     lxc_exec "$chassis" "microovn.ovs-vsctl set Open_vSwitch . external-ids:microovn-bgp-asn=$host_asn"
     lxc_exec "$chassis" "microovn.ovs-vsctl set Open_vSwitch . external-ids:microovn-bgp-router-id=$router_id"
 
+    echo "# ($chassis) Waiting for the redirect to attach (next 30s tick)" >&3
+    wait_until "attach_redirect_set $chassis $lrp" false 60
+
     echo "# ($chassis) Waiting for the discover session to establish" >&3
     wait_until "attach_discover_bgp_established $chassis" false 60
 
-    # accept_ra=0 on the link so no RA-derived kernel default is installed, and
-    # the rendered config carries the RFC 8950 extended next hop + next hop self.
-    run lxc_exec "$chassis" "cat /proc/sys/net/ipv6/conf/$bridge/accept_ra"
-    assert_output --regexp '^0$'
+    # The redirect pinpoints BIRD to the anchor LRP's link-local and advertises
+    # that link-local as the IPv4 next hop.
     run lxc_exec "$chassis" \
-        "grep -q 'extended next hop on' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'next hop self ebgp' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'protocol radv bridge_0_discover_radv' /var/snap/microovn/common/data/bird/bird.conf"
+        "grep -q 'next hop self ebgp' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'extended next hop on' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'interface \"mp' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'neighbor range fe80::/10 external' /var/snap/microovn/common/data/bird/bird.conf"
     assert_success
 
     # Prove the export path: drop a chassis-local /32 and assert the FRR peer
-    # receives it with the session-source (bridge) link-local as the next hop.
+    # receives it with the LRP's link-local (the internal port shares the LRP's
+    # MAC, so its link-local is the LRP's) as the next hop.
     local advertised_ip=172.16.99.99
-    local bridge_ll
-    bridge_ll=$(attach_peer_link_local "$chassis" "$bridge")
+    local lrp_ll
+    port=$(attach_host_port "$lrp")
+    wait_until "attach_peer_link_local_is_set $chassis $port" false 30
+    lrp_ll=$(attach_peer_link_local "$chassis" "$port")
+    echo "# ($chassis) redirect port $port link-local is $lrp_ll" >&3
     lxc_exec "$chassis" "ip route add $advertised_ip/32 dev lo table 42 metric 50"
     echo "# ($BGP_PEER) Waiting to receive $advertised_ip/32 over BGP" >&3
     wait_until "container_has_ipv4_route $BGP_PEER $advertised_ip $BGP_CONTAINER_INT_IFACE" false 60
-    wait_until "frr_nexthop_is $BGP_PEER $advertised_ip $bridge_ll" false 60
+    wait_until "frr_nexthop_is $BGP_PEER $advertised_ip $lrp_ll" false 60
     lxc_exec "$chassis" "ip route del $advertised_ip/32 table 42"
 
     echo "# ($chassis) Removing the discover intent to detach" >&3
     lxc_exec "$chassis" "microovn.ovs-vsctl remove bridge $bridge external-ids microovn-bgp-peers"
     wait_until "attach_bird_config_gone $chassis" false 30
+    wait_until "attach_redirect_gone $chassis $lrp" false 60
 }
 
 # attach_bridge_peering_per_vlan
 #
-# Two provider VLANs on one operator bridge: VLAN 100 unnumbered via discover and
-# VLAN 200 numbered IPv4. Asserts two BIRD BGP instances (bridge_0_discover +
+# Two NUMBERED provider VLANs on one operator bridge (VLAN 100 and VLAN 200).
+# Unnumbered bridge-peering moved to the redirect internals and can no longer mix
+# with numbered peers on the same anchor, so both VLANs here are numbered /32
+# point-to-point. Asserts two numbered BIRD BGP instances (uplink_0_peer_0 +
 # uplink_1_peer_0), each bound to its <bridge>.<vlan> interface, both
-# Established, with the per-VLAN next hops.
+# Established.
 attach_bridge_peering_per_vlan() {
     local chassis="$TEST_CONTAINER"
     local tor_asn=4200000100
@@ -1450,12 +1499,13 @@ attach_bridge_peering_per_vlan() {
     local bridge=br-bgp
     local lr=lr-ext
     local lrp=lrp-ext
-    local transit_host=10.0.1.1
-    local transit_peer=10.0.1.2
+    local transit_host_100=10.0.2.1
+    local transit_peer_100=10.0.2.2
+    local transit_host_200=10.0.1.1
+    local transit_peer_200=10.0.1.2
     local tor_ns=tor
     local tor_trunk=tor-trunk
     local tor_peer=tor-peer
-    local chassis_ll
 
     # Defensive: clear any leftover owner topology or emulated ToR from a prior
     # fixture so the externally-owned bridge/LR and the netns/veth created below
@@ -1468,30 +1518,22 @@ attach_bridge_peering_per_vlan() {
     lxc_exec "$chassis" "microovn.ovs-vsctl add-br $bridge"
     lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge $OVN_CONTAINER_INT_IFACE"
     lxc_exec "$chassis" "ip link set $bridge up"
-    # VLAN 100 discovers the ToR; VLAN 200 is a numbered /32 point-to-point.
-    lxc_exec "$chassis" "microovn.ovs-vsctl set bridge $bridge external-ids:microovn-bgp-peers.100=discover"
-    lxc_exec "$chassis" "microovn.ovs-vsctl set bridge $bridge external-ids:microovn-bgp-peers.200=$tor_asn@$transit_peer"
+    lxc_exec "$chassis" "microovn.ovs-vsctl set bridge $bridge external-ids:microovn-bgp-peers.100=$tor_asn@$transit_peer_100"
+    lxc_exec "$chassis" "microovn.ovs-vsctl set bridge $bridge external-ids:microovn-bgp-peers.200=$tor_asn@$transit_peer_200"
     # The provider VLAN subinterfaces are OVS *internal* ports with a tag (the
     # OVS-native way to expose a per-VLAN access interface); a Linux vlan device
     # on top of an OVS bridge is not switched through by OVS.
-    lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge $bridge.100 tag=100 -- set interface $bridge.100 type=internal && ip link set $bridge.100 up" || true
-    lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge $bridge.200 tag=200 -- set interface $bridge.200 type=internal && ip link set $bridge.200 up && ip addr add $transit_host/32 dev $bridge.200" || true
+    lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge $bridge.100 tag=100 -- set interface $bridge.100 type=internal && ip link set $bridge.100 up && ip addr add $transit_host_100/32 dev $bridge.100" || true
+    lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge $bridge.200 tag=200 -- set interface $bridge.200 type=internal && ip link set $bridge.200 up && ip addr add $transit_host_200/32 dev $bridge.200" || true
 
     # The ToR is emulated INSIDE the chassis with a network namespace + veth pair,
     # so no VLAN-tagged frame crosses the host LXD bridge (whose vlan_filtering
     # silently drops them). One veth end becomes a trunk port (trunks=100,200)
     # on br-bgp, so the tagged provider traffic is switched to the per-VLAN
     # internal ports entirely inside the container; the other end is homed in
-    # $tor_ns and carries the provider VLANs as Linux VLAN subinterfaces: .100
-    # (unnumbered discovery) and .200 (numbered IPv4). The .100 interface is
-    # assigned an address in 2001:db8:eb::/64 so BIRD's radv advertises that
-    # prefix in its RAs (radv only announces prefixes assigned to an interface),
-    # and the .200 interface gets the on-link route to the transit host so the
-    # ToR kernel answers the chassis's ARP for the numbered peer.
-    wait_until "attach_peer_link_local_is_set $chassis $bridge.100" false 30
-    chassis_ll=$(attach_peer_link_local "$chassis" "$bridge.100")
-    echo "# ($chassis) $bridge.100 link-local is $chassis_ll" >&3
-
+    # $tor_ns and carries the provider VLANs as Linux VLAN subinterfaces, each
+    # with the on-link route to its transit host so the ToR kernel answers the
+    # chassis's ARP for each numbered peer.
     lxc_exec "$chassis" "ip netns add $tor_ns"
     lxc_exec "$chassis" "ip link add $tor_trunk type veth peer name $tor_peer"
     lxc_exec "$chassis" "microovn.ovs-vsctl add-port $bridge $tor_trunk"
@@ -1504,17 +1546,13 @@ attach_bridge_peering_per_vlan() {
         ip netns exec $tor_ns ip link add link $tor_peer name $tor_peer.200 type vlan id 200 && \
         ip netns exec $tor_ns ip link set $tor_peer.100 up && \
         ip netns exec $tor_ns ip link set $tor_peer.200 up && \
-        ip netns exec $tor_ns ip addr add $transit_peer/32 dev $tor_peer.200 && \
-        ip netns exec $tor_ns ip route add $transit_host/32 dev $tor_peer.200 && \
-        ip netns exec $tor_ns ip addr add 2001:db8:eb::1/64 dev $tor_peer.100"
+        ip netns exec $tor_ns ip addr add $transit_peer_100/32 dev $tor_peer.100 && \
+        ip netns exec $tor_ns ip route add $transit_host_100/32 dev $tor_peer.100 && \
+        ip netns exec $tor_ns ip addr add $transit_peer_200/32 dev $tor_peer.200 && \
+        ip netns exec $tor_ns ip route add $transit_host_200/32 dev $tor_peer.200"
 
     # A second, standalone BIRD instance (from the microovn snap) plays the ToR
-    # inside the netns. On .100 it advertises Router Advertisements (radv only
-    # announces prefixes assigned to the interface, so 2001:db8:eb::/64 was put
-    # there above) AND actively initiates the unnumbered eBGP session to the
-    # chassis bridge's link-local (mirroring FRR, which actively connects); the
-    # chassis's discover BGP listens for that inbound session. On .200 it runs
-    # the numbered eBGP session.
+    # inside the netns, running one numbered eBGP session per provider VLAN.
     cat <<EOF | lxc_exec "$chassis" "cat > /tmp/tor-bird.conf"
 log stderr all;
 router id 192.0.2.2;
@@ -1528,29 +1566,23 @@ protocol direct {
     ipv6;
 }
 
-protocol radv tor_radv {
-    interface "$tor_peer.100" {
-        min ra interval 3;
-        max ra interval 4;
-    };
-}
-
-protocol bgp tor_discover {
+protocol bgp tor_numbered_100 {
     local as $tor_asn;
-    neighbor $chassis_ll as $host_asn;
+    local $transit_peer_100;
+    neighbor $transit_host_100 as $host_asn;
     interface "$tor_peer.100";
-    direct;
+    onlink yes;
     ipv4 {
-        extended next hop on;
+        next hop self;
         import all;
         export none;
     };
 }
 
-protocol bgp tor_numbered {
+protocol bgp tor_numbered_200 {
     local as $tor_asn;
-    local $transit_peer;
-    neighbor $transit_host as $host_asn;
+    local $transit_peer_200;
+    neighbor $transit_host_200 as $host_asn;
     interface "$tor_peer.200";
     onlink yes;
     ipv4 {
@@ -1562,7 +1594,7 @@ protocol bgp tor_numbered {
 EOF
     lxc_exec "$chassis" "ip netns exec $tor_ns /snap/microovn/current/usr/sbin/bird -c /tmp/tor-bird.conf -s /tmp/tor-bird.ctl -P /tmp/tor-bird.pid -f > /tmp/tor-bird.log 2>&1 & echo \$! > /tmp/tor-bird.shellpid"
 
-    echo "# ($chassis) Creating the addressless anchor LRP for $bridge" >&3
+    echo "# ($chassis) Creating the anchor LRP for $bridge" >&3
     lxc_exec "$chassis" \
         "microovn.ovn-nbctl \
             lr-add $lr \
@@ -1574,15 +1606,15 @@ EOF
     lxc_exec "$chassis" "microovn.ovs-vsctl set Open_vSwitch . external-ids:microovn-bgp-router-id=$router_id"
 
     echo "# ($chassis) Waiting for both BGP instances to establish" >&3
-    wait_until "attach_discover_bgp_established $chassis" false 60
+    wait_until "attach_protocol_established $chassis uplink_0_peer_0" false 60
     wait_until "attach_protocol_established $chassis uplink_1_peer_0" false 60
 
-    # Two BIRD BGP instances, one per VLAN, bound to their VLAN subinterface and
-    # per-VLAN neighbour table.
+    # Two numbered BIRD BGP instances, one per VLAN, bound to their VLAN
+    # subinterface /32 point-to-point.
     run lxc_exec "$chassis" "grep -c 'protocol bgp ' /var/snap/microovn/common/data/bird/bird.conf"
     assert_output --regexp '^2$'
     run lxc_exec "$chassis" \
-        "grep -q 'neighbor table peers_100;' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'interface \"$bridge.100\";' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'interface \"$bridge.200\";' /var/snap/microovn/common/data/bird/bird.conf"
+        "grep -q 'interface \"$bridge.100\";' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'interface \"$bridge.200\";' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'neighbor $transit_peer_100 as $tor_asn;' /var/snap/microovn/common/data/bird/bird.conf && grep -q 'neighbor $transit_peer_200 as $tor_asn;' /var/snap/microovn/common/data/bird/bird.conf"
     assert_success
 
     echo "# ($chassis) Removing the per-VLAN intents to detach" >&3
@@ -1659,7 +1691,7 @@ attach_external_router_multiprovider() {
             -- lsp-set-addresses lsp-$lr_a router \
             -- lsp-add $ls_a lsp-$ls_a-localnet \
             -- lsp-set-type lsp-$ls_a-localnet localnet \
-            -- lsp-set-options lsp-$ls_a-localnet network_name=$physnet_a \
+            -- lsp-set-options lsp-$ls_a-localnet network_name=$physnet_a localnet_learn_fdb=true \
             -- lsp-set-addresses lsp-$ls_a-localnet unknown"
 
     echo "# ($chassis) Creating provider B topology (vrf-id $learn_b)" >&3
@@ -1675,7 +1707,7 @@ attach_external_router_multiprovider() {
             -- lsp-set-addresses lsp-$lr_b router \
             -- lsp-add $ls_b lsp-$ls_b-localnet \
             -- lsp-set-type lsp-$ls_b-localnet localnet \
-            -- lsp-set-options lsp-$ls_b-localnet network_name=$physnet_b \
+            -- lsp-set-options lsp-$ls_b-localnet network_name=$physnet_b localnet_learn_fdb=true \
             -- lsp-set-addresses lsp-$ls_b-localnet unknown"
 
     echo "# ($chassis) Stamping attach markers with per-provider advertise tables" >&3
@@ -1694,16 +1726,19 @@ attach_external_router_multiprovider() {
     run lxc_exec "$chassis" "microovn.ovn-nbctl get Logical_Router $lr_b options:dynamic-routing-vrf-id"
     assert_output --partial "$learn_b"
 
-    # The rendered BIRD config is the per-provider multi-provider form: distinct
-    # BIRD routing tables, VRF directives and advertise tables per provider.
+    # The rendered BIRD config is the per-provider multi-provider unnumbered
+    # form: distinct BIRD routing tables and advertise tables per provider, no
+    # VRF directive (option-2 internal ports), unnumbered link-local source.
     run lxc_exec "$chassis" \
         "grep -q 'ipv4 table attach_0;' /var/snap/microovn/common/data/bird/bird.conf && \
          grep -q 'ipv4 table attach_1;' /var/snap/microovn/common/data/bird/bird.conf && \
-         grep -q 'vrf \"ovnvrf$learn_a\"' /var/snap/microovn/common/data/bird/bird.conf && \
-         grep -q 'vrf \"ovnvrf$learn_b\"' /var/snap/microovn/common/data/bird/bird.conf && \
+         grep -q 'interface \"mp' /var/snap/microovn/common/data/bird/bird.conf && \
+         grep -q 'next hop self ebgp;' /var/snap/microovn/common/data/bird/bird.conf && \
          grep -q 'kernel table $advert_a' /var/snap/microovn/common/data/bird/bird.conf && \
          grep -q 'kernel table $advert_b' /var/snap/microovn/common/data/bird/bird.conf"
     assert_success
+    run lxc_exec "$chassis" "grep -q 'vrf ' /var/snap/microovn/common/data/bird/bird.conf"
+    assert_failure
 
     echo "# ($chassis) Waiting on both BGP sessions" >&3
     wait_until "attach_bgp_established $chassis" false 60

@@ -34,6 +34,10 @@ func TestValidateBridgeAddressing(t *testing.T) {
 		{"discover valid", nil, true, zero, 65101, false},
 		{"discover with peers", []types.Peer{mkp("10.0.0.2", 65000)}, true, zero, 65101, true},
 		{"discover with local", nil, true, local, 65101, true},
+		{"link-local unnumbered valid", []types.Peer{mkp("fe80::1", 65000)}, false, zero, 65101, false},
+		{"link-local unnumbered local asn", []types.Peer{mkp("fe80::1", 65101)}, false, zero, 65101, true},
+		{"link-local unnumbered with local ipv4", []types.Peer{mkp("fe80::1", 65000)}, false, local, 65101, true},
+		{"link-local unnumbered global v6", []types.Peer{mkp("2001:db8::1", 65000)}, false, zero, 65101, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -198,8 +202,10 @@ func TestBridgeBirdConfigDiscover(t *testing.T) {
 		LearnTable:     10,
 		Targets: []bridgeTarget{
 			{
-				Bridge:   "br-bgp",
-				Discover: true,
+				Bridge:     "br-bgp",
+				RouterPort: "lrp-ext",
+				FabricMAC:  "02:00:00:00:00:01",
+				Discover:   true,
 			},
 		},
 	}
@@ -208,21 +214,13 @@ func TestBridgeBirdConfigDiscover(t *testing.T) {
 	if strings.Count(bird, "protocol bgp bridge_0_discover ") != 1 {
 		t.Fatalf("expected 1 discover bgp protocol, got:\n%s", bird)
 	}
-	if strings.Count(bird, "protocol radv bridge_0_discover_radv ") != 1 {
-		t.Fatalf("expected 1 discover radv protocol, got:\n%s", bird)
-	}
 	for _, want := range []string{
-		"neighbor table peers;",
-		`interface "br-bgp";`,
 		"neighbor range fe80::/10 external;",
-		`neighbors { table peers; };`,
-		"direct;",
+		`dynamic name "bridge_0_discover_";`,
 		"next hop self ebgp;",
 		"extended next hop on;",
 		"require extended next hop on;",
-		"router discovery yes;",
-		"bfd on;",
-		`interface "br-bgp" { min rx interval 300 ms; min tx interval 300 ms; multiplier 3; };`,
+		"bfd { passive yes; };",
 		`proto = "advertisements"`,
 		"bgp_med = krt_metric;",
 	} {
@@ -230,58 +228,12 @@ func TestBridgeBirdConfigDiscover(t *testing.T) {
 			t.Errorf("rendered discover config missing %q:\n%s", want, bird)
 		}
 	}
-	// Unnumbered: no local / neighbor IPv4 pinning and no onlink directive.
-	for _, banned := range []string{"local 10.", "neighbor 10.", "onlink yes;"} {
+	// The internal-port redirect must not bind the bridge netdev, run radv
+	// discovery, use a VRF, or emit numbered pinning.
+	for _, banned := range []string{`interface "br-bgp";`, "protocol radv", "neighbor table peers;", "direct;", "bfd on;", "local 10.", "neighbor 10.", "onlink yes;", "source address", `vrf "`} {
 		if strings.Contains(bird, banned) {
 			t.Errorf("discover render unexpectedly emits %q:\n%s", banned, bird)
 		}
-	}
-}
-
-func TestBridgeDiscoverRadvAndBgp(t *testing.T) {
-	target := bridgeTarget{Bridge: "br-bgp", Vlan: 100, Discover: true}
-	radv := bridgeDiscoverRadv(2, target)
-	for _, want := range []string{
-		"protocol radv bridge_2_discover_radv {",
-		`interface "br-bgp.100" {`,
-		"router discovery yes;",
-		"neighbors { table peers_100; export all; };",
-	} {
-		if !strings.Contains(radv, want) {
-			t.Errorf("bridgeDiscoverRadv missing %q:\n%s", want, radv)
-		}
-	}
-	bgp := bridgeDiscoverBgp(2, 65101, "import all;", "advertisements", target)
-	for _, want := range []string{
-		"protocol bgp bridge_2_discover {",
-		`interface "br-bgp.100";`,
-		"neighbor range fe80::/10 external;",
-		"neighbors { table peers_100; };",
-		"extended next hop on;",
-		"next hop self ebgp;",
-		"bfd on;",
-		"import all;",
-	} {
-		if !strings.Contains(bgp, want) {
-			t.Errorf("bridgeDiscoverBgp missing %q:\n%s", want, bgp)
-		}
-	}
-}
-
-func TestBridgeDiscoverNeighborTables(t *testing.T) {
-	targets := []bridgeTarget{
-		{Bridge: "br-bgp", Discover: true},
-		{Bridge: "br-bgp", Vlan: 100, Discover: true},
-		{Bridge: "br-bgp", Vlan: 100, Discover: true},
-		{Bridge: "br-bgp", Vlan: 200, Discover: true},
-		{Bridge: "br-bgp", LocalIP: netip.MustParseAddr("10.0.0.1"), Peers: []types.Peer{{Address: "10.0.0.2", ASN: 65000}}},
-	}
-	got := bridgeDiscoverNeighborTables(targets)
-	if strings.Count(got, "neighbor table peers;") != 1 {
-		t.Errorf("expected one shared peers table, got:\n%s", got)
-	}
-	if !strings.Contains(got, "neighbor table peers_100;") || !strings.Contains(got, "neighbor table peers_200;") {
-		t.Errorf("expected per-VLAN neighbour tables, got:\n%s", got)
 	}
 }
 
@@ -337,7 +289,7 @@ func TestBridgeBirdConfigPerVlan(t *testing.T) {
 		AdvertiseTable: 42,
 		LearnTable:     10,
 		Targets: []bridgeTarget{
-			{Bridge: "br-bgp", Vlan: 100, Discover: true},
+			{Bridge: "br-bgp", Vlan: 100, RouterPort: "lrp-ext", FabricMAC: "02:00:00:00:00:01", Discover: true},
 			{
 				Bridge:  "br-bgp",
 				Vlan:    200,
@@ -349,11 +301,8 @@ func TestBridgeBirdConfigPerVlan(t *testing.T) {
 	bird := bridgeBirdConfig(cfg)
 
 	for _, want := range []string{
-		"neighbor table peers_100;",
-		"protocol radv bridge_0_discover_radv {",
 		"protocol bgp bridge_0_discover {",
-		`interface "br-bgp.100";`,
-		"neighbors { table peers_100; };",
+		"next hop self ebgp;",
 		"protocol bgp uplink_1_peer_0 {",
 		`interface "br-bgp.200";`,
 		"neighbor 10.0.1.2 as 65000;",
@@ -376,6 +325,8 @@ func TestBridgeBirdConfigPerVlanKnobs(t *testing.T) {
 			{
 				Bridge:         "br-bgp",
 				Vlan:           100,
+				RouterPort:     "lrp-ext",
+				FabricMAC:      "02:00:00:00:00:01",
 				Discover:       true,
 				LocalASN:       65200,
 				AdvertiseTable: 142,

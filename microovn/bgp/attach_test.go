@@ -78,8 +78,8 @@ func TestAttachBirdConfig(t *testing.T) {
 		AdvertiseTable: 42,
 		LearnTable:     10,
 		Targets: []attachTarget{
-			{RouterPort: "external-port", Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}, {Address: "fe80::2", ASN: 65003}}},
-			{RouterPort: "other-port", Peers: []types.Peer{{Address: "fe80::1", ASN: 65004}}},
+			{RouterPort: "external-port", MAC: "02:00:00:00:00:01", Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}, {Address: "fe80::2", ASN: 65003}}},
+			{RouterPort: "other-port", MAC: "02:00:00:00:00:02", Peers: []types.Peer{{Address: "fe80::1", ASN: 65004}}},
 		},
 	}
 	bird := attachBirdConfig(cfg)
@@ -104,10 +104,15 @@ func TestAttachBirdConfig(t *testing.T) {
 		"neighbor fe80::1 as 65002",
 		"protocol bfd {\n strict bind yes;",
 		"bfd { passive yes; };",
+		"next hop self ebgp;",
 	} {
 		if !strings.Contains(bird, want) {
 			t.Errorf("rendered config missing %q:\n%s", want, bird)
 		}
+	}
+	// Unnumbered attach is an internal port (option-2): no VRF directive.
+	if strings.Contains(bird, "vrf ") {
+		t.Errorf("unnumbered attach must not render a vrf directive:\n%s", bird)
 	}
 
 	host1, _ := attachInterfaces("external-port")
@@ -218,7 +223,7 @@ func TestAttachBirdConfigImportPolicy(t *testing.T) {
 		LocalASN:       65101,
 		AdvertiseTable: 42,
 		LearnTable:     10,
-		Targets:        []attachTarget{{RouterPort: "external-port", Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}}},
+		Targets:        []attachTarget{{RouterPort: "external-port", MAC: "02:00:00:00:00:01", Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}}},
 	}
 
 	// Zero value = default: import only the default route, forward only the
@@ -264,7 +269,7 @@ func TestAttachBirdConfigAdvertiseEqualsLearn(t *testing.T) {
 		AdvertiseTable: 10,
 		LearnTable:     10,
 		Targets: []attachTarget{
-			{RouterPort: "external-port", Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}},
+			{RouterPort: "external-port", MAC: "02:00:00:00:00:01", Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}},
 		},
 	}
 	bird := attachBirdConfig(cfg)
@@ -299,8 +304,8 @@ func TestAttachBirdConfigMultiProvider(t *testing.T) {
 		AdvertiseTable: 42,
 		LearnTable:     10,
 		Targets: []attachTarget{
-			{RouterPort: "prov-a", LearnTable: 100, Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}},
-			{RouterPort: "prov-b", LearnTable: 200, Peers: []types.Peer{{Address: "fe80::1", ASN: 65003}}},
+			{RouterPort: "prov-a", LearnTable: 100, MAC: "02:00:00:00:00:01", Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}},
+			{RouterPort: "prov-b", LearnTable: 200, MAC: "02:00:00:00:00:02", Peers: []types.Peer{{Address: "fe80::1", ASN: 65003}}},
 		},
 	}
 
@@ -314,18 +319,22 @@ func TestAttachBirdConfigMultiProvider(t *testing.T) {
 		"ipv4 table attach_1;",
 		"ipv4 table attach_0_learned;",
 		"ipv4 table attach_1_learned;",
-		`vrf "ovnvrf100"`,
-		`vrf "ovnvrf200"`,
 		"kernel table 100",
 		"kernel table 200",
 		`proto = "advertisements_0"`,
 		`proto = "advertisements_1"`,
 		"table attach_0;",
 		"table attach_1;",
+		"next hop self ebgp;",
 	} {
 		if !strings.Contains(bird, want) {
 			t.Errorf("multi-provider render missing %q:\n%s", want, bird)
 		}
+	}
+	// Unnumbered multi-provider isolation is per-BIRD-table + per-kernel-table,
+	// not per-VRF: no vrf directive may appear.
+	if strings.Contains(bird, "vrf ") {
+		t.Errorf("unnumbered multi-provider render must not emit a vrf directive:\n%s", bird)
 	}
 
 	// Each provider's BGP session imports into its own BIRD table and exports
@@ -342,7 +351,7 @@ func TestAttachBirdConfigMultiProviderCollapse(t *testing.T) {
 		AdvertiseTable: 42,
 		LearnTable:     10,
 		Targets: []attachTarget{
-			{RouterPort: "prov-a", LearnTable: 100, AdvertiseTable: 100, Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}},
+			{RouterPort: "prov-a", LearnTable: 100, AdvertiseTable: 100, MAC: "02:00:00:00:00:01", Peers: []types.Peer{{Address: "fe80::1", ASN: 65002}}},
 		},
 	}
 
@@ -626,5 +635,20 @@ func TestLinkHasAddress(t *testing.T) {
 	}
 	if linkHasAddress("no link/ether here", "02:00:00:00:00:02") {
 		t.Fatal("expected no match when no link/ether")
+	}
+}
+
+func TestLinkLocalFromMAC(t *testing.T) {
+	for _, c := range []struct{ mac, want string }{
+		{"02:00:00:00:00:01", "fe80::ff:fe00:1"},
+		{"02:00:00:00:00:02", "fe80::ff:fe00:2"},
+		{"aa:bb:cc:dd:ee:ff", "fe80::a8bb:ccff:fedd:eeff"},
+	} {
+		if got, err := linkLocalFromMAC(c.mac); err != nil || got != c.want {
+			t.Errorf("linkLocalFromMAC(%q) = %q, %v; want %q", c.mac, got, err, c.want)
+		}
+	}
+	if _, err := linkLocalFromMAC("not-a-mac"); err == nil {
+		t.Fatal("expected error for invalid MAC")
 	}
 }

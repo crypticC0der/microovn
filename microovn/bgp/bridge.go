@@ -465,6 +465,28 @@ func validateBridgeAddressing(peers []types.Peer, discover bool, localIP netip.A
 		return nil
 	}
 
+	// Unnumbered link-local peers: IPv6 link-local peers with no transit IPv4.
+	// These run through the redirect internals (source the LRP LLA), so the
+	// numbered path's "must have a transit IPv4" rule does not apply.
+	if !hasIPv4Peer(peers) {
+		if localIP.IsValid() {
+			return fmt.Errorf("link-local peers must not carry a transit IPv4")
+		}
+		for _, p := range peers {
+			if p.ASN == 0 || p.ASN == localASN {
+				return fmt.Errorf("invalid peer ASN %d", p.ASN)
+			}
+			peer, err := netip.ParseAddr(p.Address)
+			if err != nil {
+				return fmt.Errorf("peer %q is not a valid address", p.Address)
+			}
+			if !peer.Is6() || !peer.IsLinkLocalUnicast() {
+				return fmt.Errorf("unnumbered bridge-peering requires IPv6 link-local peers, got %q", p.Address)
+			}
+		}
+		return nil
+	}
+
 	if len(peers) == 0 {
 		return fmt.Errorf("no %s peers", BgpPeersKey)
 	}
@@ -549,6 +571,10 @@ func ownBridgeDynamicRouting(ctx context.Context, s microTypes.State, cfg bridge
 // table, the router plumbing is present and the dynamic-routing-port-mapping
 // entry maps the port-name to the bridge.
 func bridgeConverged(ctx context.Context, s microTypes.State, cfg bridgeConfig, target bridgeTarget) bool {
+	if isUnnumberedBridgeTarget(target) {
+		return bridgeRedirectConverged(ctx, s, cfg, target)
+	}
+
 	iface := bridgeSessionInterface(target)
 
 	if target.Discover {
@@ -632,6 +658,12 @@ func ifaceOnlinkRoutePresent(ctx context.Context, iface, peer string, table uint
 func bridgeUplink(ctx context.Context, s microTypes.State, cfg bridgeConfig, target bridgeTarget) error {
 	if bridgeConverged(ctx, s, cfg, target) {
 		return nil
+	}
+
+	// Unnumbered (discover/link-local): run the redirect internals so BIRD
+	// sources the LRP's LLA instead of the host bridge LLA.
+	if isUnnumberedBridgeTarget(target) {
+		return bridgeRedirectUplink(ctx, s, cfg, target)
 	}
 
 	// Record ownership FIRST so a later transient failure is retried next tick
@@ -730,20 +762,27 @@ func setIfaceAcceptRa(ctx context.Context, iface string) error {
 // restored even if the owner is mid-delete, while the addressing/port-mapping
 // cleanup never depends on the LRP still existing.
 func detachBridgeTarget(ctx context.Context, s microTypes.State, bridge string) error {
-	// Resolve the anchor router best-effort (the owner may already have deleted
-	// the LRP/router); a failed resolve must not block the local teardown.
-	router := ""
+	// Resolve the anchor router/LRP best-effort (the owner may already have
+	// deleted the LRP/router); a failed resolve must not block the local teardown.
+	router, lrp := "", ""
 	if lrpOut, err := ovnCmd.NBCtlCluster(ctx, s, ovnCmd.DefaultDBStateWait, "--bare", "--columns=name",
 		"find", "Logical_Router_Port", "options:dynamic-routing-port-name="+bridge); err == nil {
 		if lrps := parseOvnFind(lrpOut); len(lrps) > 0 {
 			if local := chassisScopedLRPs(lrps, s.Name(), func(lrp string) (string, string, error) {
 				return resolveTargetRouter(ctx, s, lrp)
 			}, logger.Warnf); len(local) > 0 {
+				lrp = local[0]
 				if r, _, err := resolveTargetRouter(ctx, s, local[0]); err == nil {
 					router = r
 				}
 			}
 		}
+	}
+
+	// Unnumbered targets run through the redirect internals; tear those down
+	// instead of the on-bridge addressing/route/steering cleanup.
+	if lrp != "" && bridgeRedirectActive(ctx, s, lrp) {
+		return bridgeRedirectDetach(ctx, s, bridge, router, lrp)
 	}
 
 	removeBridgePeerRoutes(ctx, s, bridge)
@@ -827,7 +866,23 @@ func removeBridgePeerRoutes(ctx context.Context, s microTypes.State, bridge stri
 // These are the same journal keys the attach path uses (keyed by router name), so
 // restoreOption/clearOptionJournal behave identically. The LRP-level
 // dynamic-routing-port-name is owner-set and is never touched.
+//
+// The router-level options are only restored once no other owned target on this
+// router still needs them. Attach and bridge-peering are mutually exclusive on a
+// node (bothDynamicIntents), so they are not owned together; the one transitional
+// case is an attach LRP still on this router, which the guard below defers for.
 func restoreBridgeDynamicRouting(ctx context.Context, s microTypes.State, router string) error {
+	// Defer the router-level restore while an attach LRP on this router remains.
+	if owned, err := ownedAttachPorts(ctx, s); err != nil {
+		return err
+	} else {
+		for _, lrp := range owned {
+			if r, _, err := resolveTargetRouter(ctx, s, lrp); err == nil && r == router {
+				return nil
+			}
+		}
+	}
+
 	rKey := attachOrigDynamicRouting + router
 	if owned, err := restoreOption(ctx, s, rKey, "Logical_Router", router, "dynamic-routing"); err != nil {
 		return err
@@ -849,15 +904,29 @@ func restoreBridgeDynamicRouting(ctx context.Context, s microTypes.State, router
 }
 
 // bridgeMappingIsOurs reports whether the chassis-local
-// dynamic-routing-port-mapping still maps a bridge's port-name to itself, i.e. a
-// previous bridgeUplink succeeded and the target is (or was) ours. mirrors
-// attachRedirectIsOurs for the attach render guard.
+// dynamic-routing-port-mapping still maps a bridge's port-name to its datapath
+// interface, i.e. a previous bridgeUplink succeeded and the target is (or was)
+// ours. Numbered maps the port-name to the bridge itself; the unnumbered redirect
+// maps it to the internal port. Either is "ours". Mirrors attachRedirectIsOurs
+// for the attach render guard.
 func bridgeMappingIsOurs(ctx context.Context, s microTypes.State, bridge string) (bool, error) {
 	mapping, err := VsctlGetIfExists(ctx, s, "Open_vSwitch", ".", "external-ids", "dynamic-routing-port-mapping")
 	if err != nil {
 		return false, err
 	}
-	return mappingContains(mapping, bridge, bridge), nil
+	return mappingHasKey(mapping, bridge), nil
+}
+
+// mappingHasKey reports whether the comma-separated dynamic-routing-port-mapping
+// value contains an entry keyed by key (regardless of its mapped value).
+func mappingHasKey(mapping, key string) bool {
+	for _, m := range strings.Split(mapping, ",") {
+		k, _, ok := strings.Cut(strings.TrimSpace(m), "=")
+		if ok && k == key {
+			return true
+		}
+	}
+	return false
 }
 
 // bridgeExportFilter renders the BGP export filter body shared by the numbered
@@ -915,80 +984,6 @@ func bridgeSessionInterface(target bridgeTarget) string {
 	return fmt.Sprintf("%s.%d", target.Bridge, target.Vlan)
 }
 
-// bridgeDiscoverPeersTable returns the BIRD neighbour-table name a discover
-// target publishes/discovery peers in: the shared "peers" table for the
-// un-suffixed form, or a per-VLAN "peers_<vlan>" table.
-func bridgeDiscoverPeersTable(target bridgeTarget) string {
-	if target.Vlan == 0 {
-		return "peers"
-	}
-	return fmt.Sprintf("peers_%d", target.Vlan)
-}
-
-// bridgeDiscoverRadv renders one radv protocol that does router discovery on a
-// discover target's session interface (learning the ToR's link-local from its
-// Router Advertisements) and publishes the discovered peers into the target's
-// neighbour table. Its protocol name is distinct from the feeding BGP protocol's
-// (bridge_%d_discover) — two protocols cannot share a name, which BIRD rejects.
-func bridgeDiscoverRadv(i int, target bridgeTarget) string {
-	return fmt.Sprintf(`protocol radv bridge_%d_discover_radv {
- interface %q {
-  router discovery yes;
-  max ra interval 4;
-  min ra interval 3;
- };
- neighbors { table %s; export all; };
-}
-`, i, bridgeSessionInterface(target), bridgeDiscoverPeersTable(target))
-}
-
-// bridgeDiscoverBgp renders one unnumbered IPv6 eBGP session for a discover
-// target. It is keyed off the radv-discovered peers in the target's neighbour
-// table and carries IPv4 NLRI via RFC 8950 extended next hop, rewriting the
-// next hop to the session-source link-local (next hop self ebgp) so a ToR sees
-// the session-source link-local as the IPv4 next hop.
-func bridgeDiscoverBgp(i int, localASN uint32, importLine, advProto string, target bridgeTarget) string {
-	return fmt.Sprintf(`protocol bgp bridge_%d_discover {
- interface %q;
- local as %d;
- neighbor range fe80::/10 external;
- dynamic name "bridge_%d_discover_";
- neighbors { table %s; };
- direct;
- ipv4 {
-  next hop self ebgp;
-  extended next hop on;
-  require extended next hop on;
-  %s
-  export filter {
-%s
-  };
- };
- bfd on;
-}
-`, i, bridgeSessionInterface(target), localASN, i, bridgeDiscoverPeersTable(target), importLine, bridgeExportFilter(advProto))
-}
-
-// bridgeDiscoverNeighborTables renders the `neighbor table` declarations for
-// every distinct discover neighbour table (the shared "peers" table is emitted
-// once; each VLAN gets its own peers_<vlan> table).
-func bridgeDiscoverNeighborTables(targets []bridgeTarget) string {
-	seen := map[string]bool{}
-	var b strings.Builder
-	for _, t := range targets {
-		if !t.Discover {
-			continue
-		}
-		table := bridgeDiscoverPeersTable(t)
-		if seen[table] {
-			continue
-		}
-		seen[table] = true
-		fmt.Fprintf(&b, "neighbor table %s;\n", table)
-	}
-	return b.String()
-}
-
 // bridgeOverrideAdvertisements renders one advertisements kernel protocol per
 // per-VLAN advertise-table override (target.AdvertiseTable != 0 and != the
 // chassis advertise table). Each reads the /32 advertisement routes its BGP
@@ -1008,26 +1003,6 @@ func bridgeOverrideAdvertisements(targets []bridgeTarget, advertise uint32) stri
  ipv4 { import filter { if net.len = 32 then accept; reject; }; export none; };
 }
 `, bridgeAdvertiseProto(t, advertise), t.AdvertiseTable)
-	}
-	return b.String()
-}
-
-// bridgeDiscoverBfdInterfaces renders the software-BFD interface blocks for the
-// discover session interfaces (300 ms x 3, so a slow ToR link-local discovery
-// does not flap the session). Each interface is emitted once.
-func bridgeDiscoverBfdInterfaces(targets []bridgeTarget) string {
-	seen := map[string]bool{}
-	var b strings.Builder
-	for _, t := range targets {
-		if !t.Discover {
-			continue
-		}
-		iface := bridgeSessionInterface(t)
-		if seen[iface] {
-			continue
-		}
-		seen[iface] = true
-		fmt.Fprintf(&b, " interface %q { min rx interval 300 ms; min tx interval 300 ms; multiplier 3; };\n", iface)
 	}
 	return b.String()
 }

@@ -83,6 +83,8 @@ const (
 	attachOrigVrfID          = "microovn-bgp-orig-vrf-id."
 	attachOrigMaintainVrf    = "microovn-bgp-orig-maintain-vrf."
 	attachOrigPortName       = "microovn-bgp-orig-port-name."
+	attachOrigRedistribute   = "microovn-bgp-orig-redistribute."
+	attachOrigLearnFdb       = "microovn-bgp-orig-learn-fdb."
 )
 
 // attachOrigEmpty is the sentinel stored in the journal when the owner had no
@@ -106,9 +108,11 @@ type attachTarget struct {
 	// MAC is the explicit LRP mac.
 	MAC string
 	// PortName is options:dynamic-routing-port-name on the LRP. MicroOVN
-	// owns this key in v2: it is computed (attachPortName), not read from the
-	// owner, and it is the key in the chassis-local dynamic-routing-port-mapping
-	// that ties the LRP to the attachment veth.
+	// owns this key in v2: it is computed (attachUplinkPortName — the opaque
+	// attach key when numbered, the internal-port interface itself when
+	// unnumbered), not read from the owner, and it is the key in the
+	// chassis-local dynamic-routing-port-mapping that ties the LRP to the
+	// speaker interface.
 	PortName string
 	// Peers are the eBGP peers from BgpPeersKey on the LRP.
 	Peers []types.Peer
@@ -268,6 +272,35 @@ func attachInterfaces(routerPort string) (host string, ovs string) {
 func attachPortName(chassis string, routerPort string) string {
 	_, ovs := attachInterfaces(routerPort)
 	return "microovn-bgp-" + chassis + "-" + ovs
+}
+
+// attachUplinkPortName returns the dynamic-routing-port-name (and the
+// dynamic-routing-port-mapping key) for a target. Numbered stays the opaque
+// per-chassis key; unnumbered is the speaker interface itself (an OVS internal
+// port), so the mapping collapses to "<name>=<name>" mirroring bridge-peering's
+// no-VRF learn model.
+func attachUplinkPortName(chassis, routerPort string, unnumbered bool) string {
+	if unnumbered {
+		host, _ := attachInterfaces(routerPort)
+		return host
+	}
+	return attachPortName(chassis, routerPort)
+}
+
+// linkLocalFromMAC derives the IPv6 link-local address OVN assigns to a logical
+// router port from its MAC (modified EUI-64). The unnumbered speaker interface
+// shares the LRP's MAC, so its EUI-64 link-local is the LRP's link-local - the
+// exact source address BIRD must use.
+func linkLocalFromMAC(mac string) (string, error) {
+	hw, err := net.ParseMAC(mac)
+	if err != nil || len(hw) != 6 {
+		return "", fmt.Errorf("invalid MAC %q", mac)
+	}
+	eui := []byte{hw[0] ^ 0x02, hw[1], hw[2], 0xff, 0xfe, hw[3], hw[4], hw[5]}
+	var ip [16]byte
+	ip[0], ip[1] = 0xfe, 0x80
+	copy(ip[8:], eui)
+	return netip.AddrFrom16(ip).String(), nil
 }
 
 // ownedAttachPorts returns the logical-router-port names this chassis has
@@ -583,10 +616,11 @@ func clearOptionJournal(ctx context.Context, s microTypes.State, journalKey stri
 
 // ownDynamicRouting sets the dynamic-routing plumbing microovn owns in v2, so
 // the owner no longer has to hand-configure it. The router gains
-// dynamic-routing=true and (only when absent) the shared chassis learn-table id;
-// the LRP gains dynamic-routing-maintain-vrf=true and the computed
-// dynamic-routing-port-name. Each prior value is journaled so detach restores
-// it.
+// dynamic-routing=true and (only when absent) the shared chassis learn-table id.
+// A numbered LRP additionally gains dynamic-routing-maintain-vrf=true (it owns a
+// veth in the VRF); an unnumbered LRP gains dynamic-routing-redistribute=nat
+// instead (no VRF). Both get the computed dynamic-routing-port-name. Each prior
+// value is journaled so detach restores it.
 func ownDynamicRouting(ctx context.Context, s microTypes.State, cfg attachConfig, target attachTarget) error {
 	rKey := attachOrigDynamicRouting + target.Router
 	if err := ownOption(ctx, s, rKey, "Logical_Router", target.Router, "dynamic-routing", "true"); err != nil {
@@ -603,9 +637,20 @@ func ownDynamicRouting(ctx context.Context, s microTypes.State, cfg attachConfig
 		}
 	}
 
-	mvKey := attachOrigMaintainVrf + target.RouterPort
-	if err := ownOption(ctx, s, mvKey, "Logical_Router_Port", target.RouterPort, "dynamic-routing-maintain-vrf", "true"); err != nil {
-		return fmt.Errorf("failed to set dynamic-routing-maintain-vrf on router port %s: %w", target.RouterPort, err)
+	// LRP-level: a numbered uplink needs its veth enslaved to the OVN VRF
+	// (maintain-vrf); the unnumbered internal-port uplink has no VRF and instead
+	// needs dynamic-routing-redistribute=nat so northd keeps maintaining the
+	// learn table (route_exchange only iterates announced routes otherwise).
+	if target.LocalIP.IsValid() {
+		mvKey := attachOrigMaintainVrf + target.RouterPort
+		if err := ownOption(ctx, s, mvKey, "Logical_Router_Port", target.RouterPort, "dynamic-routing-maintain-vrf", "true"); err != nil {
+			return fmt.Errorf("failed to set dynamic-routing-maintain-vrf on router port %s: %w", target.RouterPort, err)
+		}
+	} else {
+		rdKey := attachOrigRedistribute + target.RouterPort
+		if err := ownOption(ctx, s, rdKey, "Logical_Router_Port", target.RouterPort, "dynamic-routing-redistribute", "nat"); err != nil {
+			return fmt.Errorf("failed to set dynamic-routing-redistribute on router port %s: %w", target.RouterPort, err)
+		}
 	}
 
 	pnKey := attachOrigPortName + target.RouterPort
@@ -629,6 +674,15 @@ func restoreDynamicRouting(ctx context.Context, s microTypes.State, router, rout
 		return err
 	} else if owned {
 		if err := clearOptionJournal(ctx, s, mvKey); err != nil {
+			return err
+		}
+	}
+
+	rdKey := attachOrigRedistribute + routerPort
+	if owned, err := restoreOption(ctx, s, rdKey, "Logical_Router_Port", routerPort, "dynamic-routing-redistribute"); err != nil {
+		return err
+	} else if owned {
+		if err := clearOptionJournal(ctx, s, rdKey); err != nil {
 			return err
 		}
 	}
@@ -876,12 +930,6 @@ func resolveAttachTarget(ctx context.Context, s microTypes.State, lrp string, ro
 	}
 	target.MAC = strings.ToLower(strings.TrimSpace(mac))
 
-	// dynamic-routing-port-name is owned by microovn (v2): compute it rather
-	// than read it from the owner. It is the opaque key in the chassis-local
-	// dynamic-routing-port-mapping, so it only needs to be deterministic and
-	// per-chassis unique — attachPortName provides both.
-	target.PortName = attachPortName(chassis, lrp)
-
 	// Peers.
 	peersRaw, err := nbGetIfExists(ctx, s, "Logical_Router_Port", lrp, "external_ids:"+BgpPeersKey)
 	if err != nil {
@@ -917,6 +965,11 @@ func resolveAttachTarget(ctx context.Context, s microTypes.State, lrp string, ro
 			target.LocalIP = prefix
 		}
 	}
+
+	// dynamic-routing-port-name is owned by microovn (v2). Numbered uses the
+	// opaque per-chassis key; unnumbered uses the speaker internal port itself
+	// (see attachUplinkPortName). Computed here so every later step agrees on it.
+	target.PortName = attachUplinkPortName(chassis, lrp, !target.LocalIP.IsValid())
 
 	// Learn table (per-router VRF): resolved from the target's router now so a
 	// multi-provider deployment can place each provider on its own table. Zero
@@ -1288,7 +1341,8 @@ func preflightAttach(ctx context.Context, s microTypes.State, cfg attachConfig, 
 		return fmt.Errorf("router port %s must have an explicit, valid MAC (got %q)", target.RouterPort, target.MAC)
 	}
 
-	// The attachment veth pair and redirect LSP must not already exist.
+	// The speaker interfaces (the veth pair for numbered, the internal port for
+	// unnumbered) and the redirect LSP must not already exist.
 	host, ovs := attachInterfaces(target.RouterPort)
 	for _, iface := range []string{host, ovs} {
 		if _, err := os.Stat("/sys/class/net/" + iface); err == nil {
@@ -1321,41 +1375,53 @@ func attachConverged(ctx context.Context, s microTypes.State, cfg attachConfig, 
 	lsp := attachPortName(s.Name(), target.RouterPort)
 	vrf := getVrfName(strconv.FormatUint(uint64(effectiveLearnTable(cfg, target)), 10))
 
-	// Host veth must exist, carry the LRP's MAC and be enslaved to the OVN VRF.
-	linkOut, err := shared.RunCommand(ctx, "ip", "-d", "link", "show", "dev", host)
-	if err != nil || !linkHasMaster(linkOut, vrf) || !linkHasAddress(linkOut, target.MAC) {
-		return false
-	}
-
-	// Addressing must match the uplink's mode: a numbered uplink carries exactly
-	// its local transit CIDR (no stale extras); an unnumbered uplink has no
-	// IPv4 at all and its LRP still sends periodic RAs (so the veth acquires the
-	// LRP's link-local). This makes a numbered<->unnumbered or address flip
-	// fail convergence so attachUplink repairs it rather than leaving the old
-	// address/RA state behind.
 	if target.LocalIP.IsValid() {
+		// Numbered: the host veth must exist, carry the LRP's MAC, be enslaved to
+		// the OVN VRF and carry exactly its local transit CIDR.
+		linkOut, err := shared.RunCommand(ctx, "ip", "-d", "link", "show", "dev", host)
+		if err != nil || !linkHasMaster(linkOut, vrf) || !linkHasAddress(linkOut, target.MAC) {
+			return false
+		}
 		cidrs, err := ifaceIPv4CIDRs(ctx, host)
 		if err != nil || len(cidrs) != 1 || cidrs[0] != target.LocalIP.String() {
 			return false
 		}
+		// The OVS veth side must exist on br-int with our iface-id.
+		ifaceID, err := VsctlGetIfExists(ctx, s, "Interface", ovs, "external_ids", "iface-id")
+		if err != nil || strings.TrimSpace(ifaceID) != lsp {
+			return false
+		}
+		// maintain-vrf must still be present.
+		if mv, err := nbGetIfExists(ctx, s, "Logical_Router_Port", target.RouterPort, "options:dynamic-routing-maintain-vrf"); err != nil || strings.TrimSpace(mv) != "true" {
+			return false
+		}
 	} else {
-		send, err := nbGetIfExists(ctx, s, "Logical_Router_Port", target.RouterPort, "ipv6_ra_configs:send_periodic")
-		if err != nil || strings.TrimSpace(send) != "true" {
+		// Unnumbered (option-2): the speaker is an OVS internal port carrying the
+		// LRP MAC and no IPv4 (not a veth in a VRF).
+		linkOut, err := shared.RunCommand(ctx, "ip", "-d", "link", "show", "dev", host)
+		if err != nil || !linkHasAddress(linkOut, target.MAC) {
 			return false
 		}
 		cidrs, err := ifaceIPv4CIDRs(ctx, host)
 		if err != nil || len(cidrs) != 0 {
 			return false
 		}
+		// The LRP must still send periodic RAs (the source of the LLA).
+		if send, err := nbGetIfExists(ctx, s, "Logical_Router_Port", target.RouterPort, "ipv6_ra_configs:send_periodic"); err != nil || strings.TrimSpace(send) != "true" {
+			return false
+		}
+		// The internal port itself must exist on br-int with our iface-id.
+		ifaceID, err := VsctlGetIfExists(ctx, s, "Interface", host, "external_ids", "iface-id")
+		if err != nil || strings.TrimSpace(ifaceID) != lsp {
+			return false
+		}
+		// distribute=nat must be present (the no-VRF learn-side gate).
+		if rd, err := nbGetIfExists(ctx, s, "Logical_Router_Port", target.RouterPort, "options:dynamic-routing-redistribute"); err != nil || !routingProtocolsHas(rd, "nat") {
+			return false
+		}
 	}
 
-	// The OVS side must exist on br-int with our iface-id.
-	ifaceID, err := VsctlGetIfExists(ctx, s, "Interface", ovs, "external_ids", "iface-id")
-	if err != nil || strings.TrimSpace(ifaceID) != lsp {
-		return false
-	}
-
-	// The dynamic-routing-port-mapping entry must map the port to the host veth.
+	// The dynamic-routing-port-mapping entry must map the port to the speaker.
 	mapping, err := VsctlGetIfExists(ctx, s, "Open_vSwitch", ".", "external-ids", "dynamic-routing-port-mapping")
 	if err != nil || !mappingContains(mapping, target.PortName, host) {
 		return false
@@ -1372,9 +1438,6 @@ func attachConverged(ctx context.Context, s microTypes.State, cfg attachConfig, 
 	// or the ovn-bgp plugin touching the router options) can drop it, so drift
 	// here fails convergence and is repaired by ownDynamicRouting in attachUplink.
 	if dr, err := nbGetIfExists(ctx, s, "Logical_Router", target.Router, "options:dynamic-routing"); err != nil || strings.TrimSpace(dr) != "true" {
-		return false
-	}
-	if mv, err := nbGetIfExists(ctx, s, "Logical_Router_Port", target.RouterPort, "options:dynamic-routing-maintain-vrf"); err != nil || strings.TrimSpace(mv) != "true" {
 		return false
 	}
 	if pn, err := nbGetIfExists(ctx, s, "Logical_Router_Port", target.RouterPort, "options:dynamic-routing-port-name"); err != nil || strings.TrimSpace(pn) != target.PortName {
@@ -1465,6 +1528,63 @@ func mappingContains(mapping string, key string, value string) bool {
 // the ovs side to br-int, and wires the redirect on the target LRP. It is
 // idempotent: if the attachment is already fully present it returns nil, and if
 // a previous attempt failed part-way it repairs the missing pieces.
+// verifyUnnumberedLocalnet ensures the provider-localnet prerequisites for the
+// unnumbered internal-port attach are present and fails loudly (rather than
+// silently dropping ToR traffic) when they are not. Each localnet LSP on the
+// target's switch must carry options:localnet_learn_fdb=true (so OVN learns the
+// ToR MAC and ND/SYN-ACK return traffic egresses) and addresses=unknown (so
+// multicast floods to it). Without localnet_learn_fdb the session itself still
+// establishes but the return traffic is flood-dropped.
+// reconcileUnnumberedLocalnet owns the provider-localnet options the unnumbered
+// internal-port redirect needs and fails loudly when the owner's datapath shape
+// is wrong. It sets options:localnet_learn_fdb=true (journaled + restored on
+// detach, like the LRP plumbing) so OVN learns the ToR MAC and return traffic
+// egresses, and requires addresses=unknown so multicast floods to the localnet
+// (that one is a top-level column, already the Neutron default, so it is checked
+// rather than owned).
+func reconcileUnnumberedLocalnet(ctx context.Context, s microTypes.State, sw string) error {
+	localnets, err := resolveSwitchLspsOfType(ctx, s, sw, "localnet")
+	if err != nil {
+		return err
+	}
+	if len(localnets) == 0 {
+		return fmt.Errorf("switch %s has no provider localnet LSP (unnumbered redirect requires one)", sw)
+	}
+	for _, lsp := range localnets {
+		if err := ownOption(ctx, s, attachOrigLearnFdb+lsp, "Logical_Switch_Port", lsp, "localnet_learn_fdb", "true"); err != nil {
+			return fmt.Errorf("failed to set localnet_learn_fdb on provider localnet %s: %w", lsp, err)
+		}
+		addrs, err := nbGetIfExists(ctx, s, "Logical_Switch_Port", lsp, "addresses")
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(addrs, "unknown") {
+			return fmt.Errorf("provider localnet %s on switch %s must have addresses=unknown for unnumbered redirect", lsp, sw)
+		}
+	}
+	return nil
+}
+
+// restoreUnnumberedLocalnet restores the localnet_learn_fdb option MicroOVN owned
+// on a switch's provider localnet LSPs, for the detach path.
+func restoreUnnumberedLocalnet(ctx context.Context, s microTypes.State, sw string) error {
+	localnets, err := resolveSwitchLspsOfType(ctx, s, sw, "localnet")
+	if err != nil {
+		return err
+	}
+	for _, lsp := range localnets {
+		key := attachOrigLearnFdb + lsp
+		if owned, err := restoreOption(ctx, s, key, "Logical_Switch_Port", lsp, "localnet_learn_fdb"); err != nil {
+			return err
+		} else if owned {
+			if err := clearOptionJournal(ctx, s, key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func attachUplink(ctx context.Context, s microTypes.State, cfg attachConfig, target attachTarget) error {
 	host, ovs := attachInterfaces(target.RouterPort)
 	lsp := attachPortName(s.Name(), target.RouterPort)
@@ -1483,66 +1603,12 @@ func attachUplink(ctx context.Context, s microTypes.State, cfg attachConfig, tar
 		return err
 	}
 
-	// Own the dynamic-routing plumbing (v2): microovn sets dynamic-routing=true,
-	// the learn-table vrf-id (when absent), maintain-vrf and the computed
-	// port-name, instead of requiring the owner to have pre-configured them.
-	// Journaling is idempotent, so a half-done attach that is retried never
-	// overwrites the owner's originals.
+	// Own the dynamic-routing plumbing (v2): dynamic-routing=true, the learn-table
+	// vrf-id (when absent), maintain-vrf (numbered) or redistribute=nat
+	// (unnumbered), and the computed port-name. Journaling is idempotent, so a
+	// half-done attach that is retried never overwrites the owner's originals.
 	if err := ownDynamicRouting(ctx, s, cfg, target); err != nil {
 		return err
-	}
-
-	// The VRF is owned by OVN: wait for it rather than creating a competing one.
-	if _, err := shared.RunCommand(ctx, "ip", "link", "show", "dev", vrf); err != nil {
-		return fmt.Errorf("OVN VRF %s not ready: %w", vrf, err)
-	}
-
-	// Create the veth pair if absent.
-	if _, err := shared.RunCommand(ctx, "ip", "link", "show", "dev", host); err != nil {
-		if _, err := shared.RunCommand(ctx, "ip", "link", "add", host, "type", "veth", "peer", "name", ovs); err != nil {
-			return err
-		}
-	}
-
-	for _, args := range [][]string{
-		{"link", "set", "dev", host, "address", target.MAC},
-		{"link", "set", "dev", host, "master", vrf},
-		{"link", "set", "dev", host, "up"},
-		{"link", "set", "dev", ovs, "up"},
-	} {
-		if _, err := shared.RunCommand(ctx, "ip", args...); err != nil {
-			return err
-		}
-	}
-
-	// Address the veth per its mode. A numbered uplink gets exactly its local
-	// transit CIDR (the kernel derives the connected route to the transit
-	// prefix, which is what makes the IPv4 peer directly reachable); any other
-	// IPv4 present (from a previous address or an unnumbered->numbered flip) is
-	// flushed. An unnumbered uplink carries no IPv4 at all, so any leftover is
-	// flushed too. This is intentionally converge-on-change, not add-only, so a
-	// mode/address flip never leaves a stale address or connected route.
-	{
-		cidrs, err := ifaceIPv4CIDRs(ctx, host)
-		if err != nil {
-			return err
-		}
-		want := target.LocalIP.String()
-		haveWant := false
-		for _, c := range cidrs {
-			if target.LocalIP.IsValid() && c == want {
-				haveWant = true
-				continue
-			}
-			if _, err := shared.RunCommand(ctx, "ip", "addr", "del", c, "dev", host); err != nil {
-				return fmt.Errorf("failed to remove stale address %s from %s: %w", c, host, err)
-			}
-		}
-		if target.LocalIP.IsValid() && !haveWant {
-			if _, err := shared.RunCommand(ctx, "ip", "addr", "add", want, "dev", host); err != nil {
-				return fmt.Errorf("failed to add %s to %s: %w", want, host, err)
-			}
-		}
 	}
 
 	brInt, err := getOvnIntegrationBridge(ctx, s)
@@ -1550,12 +1616,100 @@ func attachUplink(ctx context.Context, s microTypes.State, cfg attachConfig, tar
 		return err
 	}
 
-	if _, err := ovnCmd.VSCtl(ctx, s,
-		"--may-exist", "add-port", brInt, ovs,
-		"--", "set", "Interface", ovs,
-		"external_ids:iface-id="+lsp,
-	); err != nil {
-		return err
+	if target.LocalIP.IsValid() {
+		// Numbered: the speaker is a veth pair enslaved to the OVN VRF (the VRF
+		// is owned by OVN, so wait for it rather than creating a competing one).
+		if _, err := shared.RunCommand(ctx, "ip", "link", "show", "dev", vrf); err != nil {
+			return fmt.Errorf("OVN VRF %s not ready: %w", vrf, err)
+		}
+		// Create the veth pair if absent.
+		if _, err := shared.RunCommand(ctx, "ip", "link", "show", "dev", host); err != nil {
+			if _, err := shared.RunCommand(ctx, "ip", "link", "add", host, "type", "veth", "peer", "name", ovs); err != nil {
+				return err
+			}
+		}
+		for _, args := range [][]string{
+			{"link", "set", "dev", host, "address", target.MAC},
+			{"link", "set", "dev", host, "master", vrf},
+			{"link", "set", "dev", host, "up"},
+			{"link", "set", "dev", ovs, "up"},
+		} {
+			if _, err := shared.RunCommand(ctx, "ip", args...); err != nil {
+				return err
+			}
+		}
+
+		// A numbered uplink gets exactly its local transit CIDR on the veth (the
+		// kernel derives the connected route to the transit prefix, making the
+		// IPv4 peer directly reachable); any other IPv4 (a previous address or
+		// an unnumbered->numbered flip) is flushed. Converge-on-change, not
+		// add-only, so a mode/address flip never leaves a stale address.
+		want := target.LocalIP.String()
+		cidrs, err := ifaceIPv4CIDRs(ctx, host)
+		if err != nil {
+			return err
+		}
+		haveWant := false
+		for _, c := range cidrs {
+			if c == want {
+				haveWant = true
+				continue
+			}
+			if _, err := shared.RunCommand(ctx, "ip", "addr", "del", c, "dev", host); err != nil {
+				return fmt.Errorf("failed to remove stale address %s from %s: %w", c, host, err)
+			}
+		}
+		if !haveWant {
+			if _, err := shared.RunCommand(ctx, "ip", "addr", "add", want, "dev", host); err != nil {
+				return fmt.Errorf("failed to add %s to %s: %w", want, host, err)
+			}
+		}
+
+		if _, err := ovnCmd.VSCtl(ctx, s,
+			"--may-exist", "add-port", brInt, ovs,
+			"--", "set", "Interface", ovs,
+			"external_ids:iface-id="+lsp,
+		); err != nil {
+			return err
+		}
+	} else {
+		// Unnumbered (option-2): a single OVS internal port on the integration
+		// bridge, no veth pair and no VRF.
+		if err := reconcileUnnumberedLocalnet(ctx, s, target.Switch); err != nil {
+			return err
+		}
+
+		if _, err := ovnCmd.VSCtl(ctx, s,
+			"--may-exist", "add-port", brInt, host,
+			"--", "set", "Interface", host,
+			"type=internal",
+			"external_ids:iface-id="+lsp,
+		); err != nil {
+			return err
+		}
+
+		// The internal port shares the LRP MAC so EUI-64 derives the LRP's
+		// link-local, which is BIRD's strict-bind source address. Flush any
+		// kernel auto-generated (possibly tentative) link-local, then pin ours
+		// explicitly with nodad so it is present and non-tentative.
+		for _, args := range [][]string{
+			{"link", "set", "dev", host, "address", target.MAC},
+			{"link", "set", "dev", host, "up"},
+		} {
+			if _, err := shared.RunCommand(ctx, "ip", args...); err != nil {
+				return err
+			}
+		}
+		lla, err := linkLocalFromMAC(target.MAC)
+		if err != nil {
+			return err
+		}
+		if _, err := shared.RunCommand(ctx, "ip", "-6", "addr", "flush", "dev", host, "scope", "link"); err != nil {
+			return fmt.Errorf("failed to flush link-local on %s: %w", host, err)
+		}
+		if _, err := shared.RunCommand(ctx, "ip", "-6", "addr", "add", lla+"/64", "dev", host, "nodad"); err != nil {
+			return fmt.Errorf("failed to pin link-local %s on %s: %w", lla, host, err)
+		}
 	}
 
 	if err := updatePortMapping(ctx, s, target.PortName, host); err != nil {
@@ -1612,7 +1766,15 @@ func attachUplink(ctx context.Context, s microTypes.State, cfg attachConfig, tar
 func detachPort(ctx context.Context, s microTypes.State, routerPort string) error {
 	host, ovs := attachInterfaces(routerPort)
 	lsp := attachPortName(s.Name(), routerPort)
-	portName := attachPortName(s.Name(), routerPort)
+
+	// The unnumbered uplink is an OVS internal port (not a veth pair), so it
+	// uses the speaker interface name as the mapping key and is torn down with
+	// del-port rather than `ip link delete`. Detect by interface type.
+	unnumbered := false
+	if ifaceType, _ := VsctlGetIfExists(ctx, s, "Interface", host, "type", ""); strings.TrimSpace(ifaceType) == "internal" {
+		unnumbered = true
+	}
+	portName := attachUplinkPortName(s.Name(), routerPort, unnumbered)
 
 	// The router owning this port is needed to restore the router-level
 	// dynamic-routing options once the last owned LRP on it is gone. If the
@@ -1645,15 +1807,33 @@ func detachPort(ctx context.Context, s microTypes.State, routerPort string) erro
 		return err
 	}
 
-	// Remove the ovs interface.
-	if _, err := ovnCmd.VSCtl(ctx, s, "--if-exists", "del-port", ovs); err != nil {
-		return err
+	if unnumbered {
+		// The internal port is the OVS interface itself.
+		if _, err := ovnCmd.VSCtl(ctx, s, "--if-exists", "del-port", host); err != nil {
+			return err
+		}
+	} else {
+		// Remove the ovs veth side and the host veth.
+		if _, err := ovnCmd.VSCtl(ctx, s, "--if-exists", "del-port", ovs); err != nil {
+			return err
+		}
+		if _, err := os.Stat("/sys/class/net/" + host); err == nil {
+			if _, err := shared.RunCommand(ctx, "ip", "link", "delete", host); err != nil {
+				return err
+			}
+		}
 	}
 
-	// Remove the veth if present.
-	if _, err := os.Stat("/sys/class/net/" + host); err == nil {
-		if _, err := shared.RunCommand(ctx, "ip", "link", "delete", host); err != nil {
-			return err
+	// The unnumbered redirect also owned localnet_learn_fdb on the anchor's
+	// provider localnet; restore it (best-effort — the owner may already have
+	// torn the topology down).
+	if unnumbered {
+		if sw, err := resolveLRPSwitch(ctx, s, routerPort); err == nil {
+			if err := restoreUnnumberedLocalnet(ctx, s, sw); err != nil {
+				logger.Warnf("Failed to restore localnet_learn_fdb on %s: %v", sw, err)
+			}
+		} else {
+			logger.Warnf("Failed to resolve anchor switch for %s during unnumbered detach: %v", routerPort, err)
 		}
 	}
 
@@ -1901,7 +2081,6 @@ protocol kernel egress_%d {
 				continue
 			}
 			fmt.Fprintf(&b, `protocol bgp uplink_%d_peer_%d {
- vrf "%s";
  interface "%s";
  local as %d;
  neighbor %s as %d;
@@ -1909,7 +2088,7 @@ protocol kernel egress_%d {
   table attach_%d;
   extended next hop on;
   require extended next hop on;
-  next hop self;
+  next hop self ebgp;
   %s
   export filter {
    if proto = "advertisements_%d" && net.len = 32 && defined(krt_metric) then {
@@ -1921,7 +2100,7 @@ protocol kernel egress_%d {
  };
  bfd { passive yes; };
 }
-`, i, j, vrf, host, r.asn, p.Address, p.ASN, i, r.importLine, i)
+`, i, j, host, r.asn, p.Address, p.ASN, i, r.importLine, i)
 		}
 	}
 
@@ -1999,9 +2178,6 @@ func renderBirdConfig(attach *attachConfig, bridge *bridgeConfig) string {
 	b.WriteString("protocol bfd {\n strict bind yes;\n")
 	if underlay != nil {
 		b.WriteString(underlayBfdInterfaces(*underlay))
-	}
-	if bridge != nil {
-		b.WriteString(bridgeDiscoverBfdInterfaces(bridge.Targets))
 	}
 	b.WriteString("}\n")
 
@@ -2102,14 +2278,13 @@ protocol kernel bridge_learn {
 					continue
 				}
 				fmt.Fprintf(&b, `protocol bgp uplink_%d_peer_%d {
- vrf "%s";
  interface "%s";
  local as %d;
  neighbor %s as %d;
  ipv4 {
   extended next hop on;
   require extended next hop on;
-  next hop self;
+  next hop self ebgp;
   %s
   export filter {
    if proto = "advertisements" && net.len = 32 && defined(krt_metric) then {
@@ -2121,23 +2296,22 @@ protocol kernel bridge_learn {
  };
  bfd { passive yes; };
 }
-`, i, j, vrfName, host, localASN, p.Address, p.ASN, importLine)
+`, i, j, host, localASN, p.Address, p.ASN, importLine)
 			}
 		}
 	}
 
 	// Bridge-peering BGP sessions (indices offset after the attach targets). A
-	// numbered target renders one session per declared peer; a discover target
-	// renders a per-VLAN radv peer-discovery chain feeding one unnumbered eBGP
-	// session. Per-VLAN ASN/import-filter/advertise-table overrides are honoured
-	// per target; router-id stays chassis-global.
+	// numbered target renders one session per declared peer; an unnumbered
+	// (discover or link-local) target renders a passive internal-port BGP block
+	// that accepts the ToR it discovers. Per-VLAN ASN/import-filter/advertise-table
+	// overrides are honoured per target; router-id stays chassis-global.
 	if bridge != nil {
 		offset := 0
 		if attach != nil {
 			offset = len(attach.Targets)
 		}
 		b.WriteString(bridgeOverrideAdvertisements(bridge.Targets, advertise))
-		b.WriteString(bridgeDiscoverNeighborTables(bridge.Targets))
 		for i, target := range bridge.Targets {
 			targetASN := localASN
 			if target.LocalASN != 0 {
@@ -2148,12 +2322,12 @@ protocol kernel bridge_learn {
 				targetImport = target.ImportPolicy.importLine()
 			}
 			advProto := bridgeAdvertiseProto(target, advertise)
+			if isUnnumberedBridgeTarget(target) {
+				fmt.Fprintf(&b, "%s\n", bridgeRedirectBlock(offset+i, target, targetASN, targetImport, advProto))
+				continue
+			}
 			for j, p := range target.Peers {
 				fmt.Fprintf(&b, "%s\n", bridgeBgpBlock(offset+i, j, targetASN, targetImport, advProto, target, p))
-			}
-			if target.Discover {
-				fmt.Fprintf(&b, "%s\n", bridgeDiscoverRadv(offset+i, target))
-				fmt.Fprintf(&b, "%s\n", bridgeDiscoverBgp(offset+i, targetASN, targetImport, advProto, target))
 			}
 		}
 	}
